@@ -5,6 +5,8 @@
 > 硬件口径以《硬件清单与接线》与《00-项目总览与硬数据速查》为准。
 
 > 🔴 **2026-11-24 固件清理**：STM32 已删除 `pca9685.c/h`、`arm_control.c/h`、`$JOINT/$MOVE/$STATE/$HOME/$RESUME` 与六舵机/ADC/I2C/DMA 代码。本文中涉及机械臂回初始位、`$JOINT`、PCA9685 的段落都是**历史验收记录**，不能直接用于当前固件；当前底盘验收见本文末「A 项：现行底盘实机验收（Rebuild + `$CAR` 判据）」。
+>
+> ⚠️ 同理，本文里 `/api/state` 的 `pulses`（PCA9685 脉宽，如 1580/1900）也是 PWM 时代的返回体；当前总线舵机固件的 `/api/state` 回 `positions`（0~1000 位置，软限位 10~990、J6 300~681），机械臂命令字是 `$ARM,...`（见 `机械臂-总线舵机接线与$ARM命令.md`），别拿 `pulses` 去验现在这条链路。
 
 ## 目录
 
@@ -378,7 +380,7 @@ python3 -B /root/kunpeng_vision/robot/voice_gateway.py --self-test
 curl -s -X POST http://127.0.0.1:5000/api/state -H "Content-Type: application/json" -d '{}'
 ```
 
-期望：`ok:true` + `pulses` 6 路真实脉宽。`/api/state` **没有兜底值**，`ok:true` 就等于「STATE 真回读、串口真连着」。
+期望：`ok:true` + `positions` 六路真实位置（0~1000）。`/api/state` **没有兜底值**，`ok:true` 就等于「真回读、串口真连着」。
 
 ```bash
 curl -s http://127.0.0.1:5000/api/ik/eye
@@ -509,19 +511,19 @@ python3 -c 'import socket;s=socket.create_connection(("127.0.0.1",9000));s.senda
 > ① 网关应答帧 ② 网关日志 `sent:true` ③ `/api/state` 脉宽真的变了 ④ 肉眼看到臂动。
 > 只看到 `$OK,HOME` 不算 —— `ok:true` 只代表串口写进去了，真结果在 `resp` 里（`send_cmd()` 已替你查）。
 
-#### 4.1 先把臂摆到 **C 姿态**（让它不在初始位，否则「动」看不出来）
+#### 4.1 先把臂摆离零位（否则「动」看不出来）
 
-C 姿态 6 路脉宽 `1636,1470,2177,1106,1450,1567`：
+> 🔴 **本节流程写于 PWM 脉宽时代**（`$JOINT` 命令 + `/api/state` 的 `pulses` 字段）。现行固件只认 `$ARM,POS`，
+> `/api/state` 回的是 `positions`（位置单位 0~1000）。照旧命令发会吃 `$ERR,2`。现行拉臂流程见
+> `docs/机械臂-总线舵机接线与$ARM命令.md`；这里只作历史验收记录，不再给旧脉宽数值。
+
+发一条 `$ARM,POS` 让 J3、J4 各偏离零位 100 单位即可，例如：
 
 ```bash
-curl -s -X POST http://127.0.0.1:5000/api/cmd -H "Content-Type: application/json" -d '{"payload":"JOINT,1636,1470,2177,1106,1450,1567"}'
+curl -s -X POST http://127.0.0.1:5000/api/move -H "Content-Type: application/json" -d '{"positions":[475,514,189,577,465,681]}'
 ```
-期望 `{"ok":true,"resp":"OK"}`。⚠️ `/api/cmd` 的 `payload` 必须**逗号分隔**，写空格会 `ERR,1`。
 
-```bash
-curl -s -X POST http://127.0.0.1:5000/api/state -H "Content-Type: application/json" -d '{}'
-```
-确认 `pulses` = `1636,1470,2177,1106,1450,1567`（**这是「动之前」的基线**）。
+期望 `{"ok":true,"got":[...]}`。再 `POST /api/state` 确认六路读数已离开零位（**这是「动之前」的基线**）。
 
 #### 4.2 喂假帧 → 臂真的回初始位
 
@@ -533,7 +535,7 @@ printf '$ASR,回初始位*61\r\n' | nc 127.0.0.1 9000
 ```bash
 curl -s -X POST http://127.0.0.1:5000/api/state -H "Content-Type: application/json" -d '{}'
 ```
-🔴 **期望 `pulses` = `1580,1900,2400,700,1450,1500`（初始位）** —— 这是「臂真的动了」的硬证据。
+🔴 **期望六路回到零位 `475,514,289,677,465,681`** —— 这是「臂真的动了」的硬证据。（PWM 时代这一步期望的是初始位脉宽，现行看 `/api/state` 的 `positions`）
 
 ```bash
 tail -5 /root/voice_gw.log
@@ -589,6 +591,10 @@ printf '$RESUME*19\r\n' | nc 127.0.0.1 9000
 
 > ✅ **11 行全绿 + 四层硬判据齐 ⇒ 阶段 2 网关链路抬 ✅**。板：`openEuler / 10.160.120.1`。
 
+> 🔴 **下表是 2026-11-14 PWM 脉宽时代的原始验收记录**：其中的 `JOINT` 命令、`/api/state` 的 `pulses` 字段、
+> 以及六路脉宽数值（如 C 姿态、初始位）都属于已删除的 PWM 固件，现行固件只认 `$ARM,POS`、回 `positions`。
+> 保留此表是为了「阶段 2 网关链路通过」这个结论的证据链，**不要照着它操作**。
+
 | # | 命令 | 期望应答 | 实测应答 | `/api/state` 脉宽 | 臂是否动 | 通过 | 时间 / 备注 |
 |---|---|---|---|---|---|---|---|
 | 0 | `--self-test` | `SELF_TEST PASS` | `SELF_TEST PASS` + `action:home` / `source:mock` | — | — | ✅ | 两层目录结构对、`../llm` import 正常 |
@@ -617,7 +623,7 @@ printf '$RESUME*19\r\n' | nc 127.0.0.1 9000
 ```bash
 curl -s -X POST http://127.0.0.1:5000/api/state -H "Content-Type: application/json" -d '{}'
 ```
-🔴 **确认臂停在初始位** `1580,1900,2400,700,1450,1500`（断电前回初始位铁律）。若上一步停在 ESTOP，先补：
+🔴 **确认臂停在零位** `475,514,289,677,465,681`（断电前回零位铁律）。若上一步停在 ESTOP，先补：
 
 ```bash
 printf '$RESUME*19\r\n' | nc 127.0.0.1 9000

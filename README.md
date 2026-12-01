@@ -37,18 +37,23 @@
 
 ## 主要功能
 
-### ✅ 当前 STM32 固件（底盘）：Rebuild 0 Error / 0 Warning（Code=24440）；未实机上电
+### ✅ 当前 STM32 固件（底盘 + 六轴总线机械臂）：Rebuild 0 Error / 0 Warning（Code=32736）；机械臂已实机，底盘未上电
 
 - **底盘驱动**：2×TB6612FNG + 4×JGB37-520(1:90) + 80mm 麦轮；TIM4 20kHz PWM（PD12~PD15）+
   8 根 DIR（PC0~3 + PB12~15）+ PE8 并联 STBY；四路定时器编码器（TIM1/TIM2/TIM3/TIM8）4 倍频测速；
   PB0 常高关闭板载 W25Q16 CS（编码器 A/B 复用 PB3/PB4/PB5 的前提；编码器由 TB6612 板 3.3V 供电，电平与 FLASH 兼容，见硬件文档）；
   麦轮逆解 + PID + 里程计，20ms 固定节拍（`CHS_Tick`）。
 - **串口协议**：USART1（PA9/PA10，115200 8N1）自定义帧 `$<CMD>[,<ARG>...]*<CK>\r\n`（XOR 校验、2 位大写 HEX），
-  命令集 `PING / LOG / CAR:VEL / STOP / ODOM / RESET / RAW / WHEEL / ENC / GAIN / CLRFAULT`，
-  以及机械臂 `ARM:POS / J / HOME / STOP / RESUME / READ / TEMP / VIN / CLRFAULT`。
+  命令集 `PING / LOG / PROTO:NC|VER / STOP / CAR:VEL|STOP|ODOM|RESET|RAW|WHEEL|ENC|GAIN|CLRFAULT`，
+  以及机械臂 `ARM:POS / J / JD / HOME / STOP / RESUME / READ / TEMP / VIN / CLRFAULT`
+  （`JD` 是拖动专用：不验证、只在同轴在途时覆盖目标，换滑杆跟手；其余运动命令都是「回读验证后才回帧」）。
 - **机械臂（六轴总线舵机）**：`servo_bus.c`（幻尔/Lobot 帧、位置/温度/电压回读、软限位、J5 背隙补偿）+
-  `arm_robot.c`（六轴零位 460/514/516/502/494/674、作业邮箱、ArmTask 10ms 轮询）；串口 **USART3 PB10/PB11**
+  `arm_robot.c`（六轴零位 475/514/289/677/465/681、作业邮箱、ArmTask 10ms 轮询）；串口 **USART3 PB10/PB11**
   经 Waveshare Bus Servo Adapter (A) 接单线总线，115200 8N1。
+  ⚠️ 2026-12-01 拆臂换齿位后重标零位，余量已挪到伸展侧（J3 前伸余 701 单位≈168°、J4 前倾余 667 单位≈160°）；
+  换齿位前那套「舵机内部角度偏差」方案已证伪废弃（CMD 17 断电不保存），J1~J4 与 J6 偏差均为 0，
+  J5 保留一枚历史 −10（只影响舵机内部角度，不参与 `$ARM,POS` 指令与 `$ARM,READ` 回读的数值对应，对零位复现与 IK 无影响），
+  详见 `docs/舵机零点与行程说明.md`。
 - **多通道**：USART1（PC 上位机）/ USART2（HC-05 蓝牙）两路对等，复用同一套帧协议；USART3 已改为机械臂专用、不再作控制源。ESP32-S3 语音节点走 Wi-Fi TCP 连鲲鹏，不占用 STM32 串口。
 
 ### 🔶 上位机 / 边缘端（鲲鹏）历史能力（不在 STM32 固件内）
@@ -98,16 +103,19 @@
 
 | 任务 | 周期 | 优先级 | 栈 | 职责 |
 |---|---|---|---|---|
-| `StartProtocolTask` | 5ms 轮询 | Normal | 2048 | 解析 UART 帧、分发命令（PING/LOG/CAR 系列） |
+| `StartProtocolTask` | 5ms 轮询 | Normal | 3072 | 解析 UART 帧、分发命令（PING/LOG/PROTO/CAR/ARM 系列）；臂阻塞期间泵队列 |
 | `StartPrintTask` | 3s | Low | 2048 | 周期打印底盘里程计/在线状态 |
 | `StartChassisTask` | 20ms | Normal | 2048 | 四路编码器读取 + 麦轮逆解 + PID + 里程计 + 速度下发 |
+| `StartArmTask` | 10ms | BelowNormal | 2048 | 六轴总线舵机作业执行 + 温度/位置/电压轮询 |
+| `StartDefaultTask` | 1ms 空转 | Normal | 512 | 各外设初始化 |
 
 - **中断只收字节**：ISR 内仅做单字节接收与帧状态机，命令解析与执行全部放在任务上下文。
 - **一把互斥锁**：`print_lock`（串口输出互斥，PrintTask 与 ProtocolTask 共用）。底盘 PID/里程计只在 ChassisTask 单任务内更新，无跨任务竞态。
-- **协议帧格式**：`$<CMD>[,<ARG>...]*<CK>\r\n`，`CK` = CMD 字段（`$` 与 `*` 之间）所有字节的 XOR，2 位大写十六进制；响应 `$OK[,<数据>]` / `$ERR,<code>`。
-- **双缓冲应答**：活动槽 + 备用槽，临界区保护，保证连发命令的应答不丢失。
+- **协议帧格式**：`$<CMD>[,<ARG>...]*<CK>\r\n`，`CK` = CMD 字段（`$` 与 `*` 之间）所有字节的 XOR，2 位大写十六进制；响应 `$OK[,<数据>]` / `$ERR,<code>[,<请求原文>]` / `$EVT,...`（主动上报，永非应答）。
+- **双缓冲应答**：活动槽 + 备用槽，写槽/搬运/发送前置位都在临界区里；每条命令解析完立刻把应答发走，
+  连发命令（多控制源同时发）时前一条的应答不会被后一条覆盖。
 
-### 阶段 1 安全监控（历史，2026-11-24 已随机械臂代码删除）
+### 阶段 1 安全监控（历史，2026-11-24 已随 PWM 机械臂代码删除）
 
 > 🔴 `arm_control.c` / `safety.c` / `acs712.c` 已整批删除，当前固件**没有** ACS712 过流急停、`ARM_STATE_FAULT`、`$FAULT/$CLEARFAULT` 或 `StartSafetyTask`。
 > 现在只剩底盘自己的堵转保护：`CHS_FAULT_STALL`（给油 300ms 编码器不走 → 拉低 STBY 并锁存），见 `chassis.c` 的 `chs_latch_stall()`。
@@ -116,7 +124,7 @@
 > - 旧方案用 `arm_control.h` 的五态机 + `safety.c` 独立任务读 ACS712，连续 3 次超 800mA 锁 `FAULT`；`STATE` 末尾追加 fault 字段以兼容老上位机 `parts[3:9]` 切片。
 > - 结论仍然成立：急停（可恢复）与故障（需人工诊断）必须分开；保护逻辑不能散落在各命令里，否则漏一处就是「急停不住」。
 
-## 三大核心支柱（2026-11-13 历史定位；机械臂链已删除）
+## 三大核心支柱（2026-11-13 历史定位；PWM 机械臂链已删除，总线臂已于 11-26 重建）
 
 > 🔴 **下面是旧「云-边-端移动操作平台」的完整构想，不是当前固件能力。** STM32 端的 PCA9685 / `$JOINT` / `$MOVE` / `STATE` 代码已于 2026-11-24 删除；
 > `kunpeng/robot`、`kunpeng/web` 里的 Python 脚本已于 2026-11-26 把协议层改写成 `$ARM`
@@ -142,18 +150,21 @@ ESP32-S3 听语音 → 鲲鹏意图解析 + `ArmIK` 算 6 路脉宽 → 串口 `
 - **✅ 已打通**：STM32 经鲲鹏的串口遥测 → 四容器 → Grafana 六路曲线。
 - **🔶 待打通**：ESP32 自身遥测（RSSI / 堆 / 唤醒计数）进 EMQX，让支柱 ③ 真正覆盖三节点。
 
-协议仍是一套：STM32 固件 / Python `arm_host.py` / C++ 引擎 / ESP32-S3 四方一致，
-帧格式 `$<CMD>[,ARGS]*<CK>\r\n`，CK = payload 逐字节 XOR、2 位大写 HEX。
+帧格式仍是同一套：STM32 固件 / 鲲鹏侧 Python（`action_primitives.py`）/ C++ 引擎 / ESP32-S3
+一律 `$<CMD>[,ARGS]*<CK>\r\n`，CK = payload 逐字节 XOR、2 位大写 HEX。
+⚠️ 但**命令字随硬件换代会变**：机械臂已从 PWM 舵机换成总线舵机，命令字是 `$ARM,POS/J/JD/HOME/READ/TEMP/VIN/...`
+（见 `docs/机械臂-总线舵机接线与$ARM命令.md`）；`kunpeng/robot/arm_host.py` 是 PWM 时代的旧上位机
+（`$MOVE/$JOINT/$STATE/$REC`），对当前固件**全部回 `ERR,2`（未知命令）**，只作历史对照，别拿它联调。
 
 当前进度：
 
 | 环节 | 状态 |
 |---|---|
-| STM32 固件（底盘 + 协议） | ✅ Rebuild 0 Error / 0 Warning（Code=24440 / RO=1016 / RW=212 / ZI=20860）；`PING`、`$CAR/$ODOM` 等**尚未实机验证** |
+| STM32 固件（底盘 + 协议） | ✅ Rebuild 0 Error / 0 Warning（Code=32736 / RO=1284 / RW=304 / ZI=21360）；机械臂 `$ARM,*` 已实机（2026-12-01 19:21 烧录，`$ARM,READ` 回 473/514/289/677/465/678），底盘 `PING`、`$CAR/$ODOM` 等**尚未实机验证** |
 | 鲲鹏 YOLOv8 识别 + MJPEG 推流 | ✅ 板上实测约 26.6 FPS（B 抽帧推理 + C V4L2/MJPG 采集优化后） |
 | 鲲鹏网页控制台 + 点选抓取 | 🔶 协议层已迁 `$ARM`（离线自测全绿）；**装车后实机复验未做**，手眼 X 待用深度相机重标 |
-| **支柱③** `iot/` 可观测性闭环（历史） | 🔶 旧六舵机遥测链路曾跑通（四容器 + Grafana `j1~j6` 曲线）；**STM32 固件已删舵机/机械臂代码，当前没有六路关节遥测**，需改成底盘 `$CAR,ODOM/WHEEL` 遥测后才能复用；ESP32 节点、eKuiper 告警仍未接 |
-| 手眼标定（眼在手，AX=XB） | 🔶 **历史能力**（12 组姿态实标，`resid` 16.7mm→**1.60mm**、`axis_cond` 0.519、`|t|`=16.7cm≈L3）；机械臂代码已于 2026-11-24 删除，`kunpeng/robot/handeye_calib.py` 仍保留 |
+| **支柱③** `iot/` 可观测性闭环（历史） | 🔶 旧六舵机遥测链路曾跑通（四容器 + Grafana `j1~j6` 曲线）；机械臂已用总线舵机重建、`$ARM,READ/TEMP/VIN` 能读六轴，但 `iot/` 的遥测源仍指向已删除的 PWM 链路，要接上得改成 `$ARM,TEMP/VIN` 或底盘 `$CAR,ODOM/WHEEL`；ESP32 节点、eKuiper 告警仍未接 |
+| 手眼标定（眼在手，AX=XB） | 🔶 **历史能力且数据已失效**（12 组姿态实标，`resid` 16.7mm→**1.60mm**、`axis_cond` 0.519、`|t|`=16.7cm≈L3）；那批数据采自旧零位，2026-12-01 换齿位后外参作废，须按 `kunpeng/docs/机械臂-手眼标定-现行方案.md` 重跑 |
 | 蓝牙 / WiFi / RFID 多通道、示教回放 | 🔶 旧项目源码已有，当前工程未重新实机复验（RC522 当前未接） |
 | `kunpeng/llm/` 意图解析 + 离线文本入口网关 + **VLM 决策层** | 🔶 `intent_parser.py` + `text_gateway.py`，44 项 unittest 全绿；🆕 `vlm_decider.py`（阶段 6 / P2）8 组自测过 —— **模型只选编号、不输出坐标**，越界编号拒绝执行。**均只输出决策、不下发**、未接真模型 / 未接主链路；`$ASR` 帧是建议草案 |
 | **支柱②** ESP32-S3 语音入口 | 🔶 **P0 核心在办**：IDF 骨架 **14 文件**（11-14 晚补 `tcp_client.c/.h` Wi-Fi TCP 上行层、`main.c` 自检帧改 `$ESTOP/$RESUME`、中文帧 `SEND_CN_HOME_FRAME=0` 闸门；11-21 再补 `audio_tx.c/.h` PCM 上行），本机帧/网关语义实证 **`PASS=24 FAIL=0`**、PC 上整机 `set-target`（rc=0）+ `idf.py build` **已通过**（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见 `docs/固件与ESP32开发.md`）；✅ **已烧录实机验证**（SoftAP/TCP 9000 往返 $OK/采音非零；9001 音频上行待验收）。待补：WakeNet 唤醒、命令词识别、ESP32 遥测进 EMQX。✅ 硬件就绪（成品板 CH343/N16R8 + INMP441 + MAX98357A + 3W 喇叭）。👉 **11-14 用户重排优先级后本项排第一**，C 侧 `protocol.c` 封帧已与鲲鹏侧逐字节 5/5 一致，路线见 `docs/固件与ESP32开发.md` |
@@ -262,7 +273,16 @@ python3 kunpeng/web/web_control.py /dev/serial/by-id/usb-1a86_USB_Serial-if00-po
 python3 kunpeng/vision/detector_service.py --source 0 --imgsz 320 --port 8080
 ```
 
-### 3. 眼在手标定（✅ 已实标：resid 1.60mm；A+ 点选链路待用实标 X 实机验证）
+### 3. 眼在手标定（🔴 以下命令已作废，仅作历史；现行方案见 `kunpeng/docs/机械臂-手眼标定-现行方案.md`）
+
+> 🔴 **2026-11-30：下面这套 `intrinsics → collect → solve` 三步不再使用。**
+> 两条理由：① 相机设备自报内参且多分辨率自洽，"再用棋盘标内参"是多余且此前标错过
+> （fx 偏 0.72%、cx 偏中心 26.6px）；② `--square 0.0082` 是 8.2mm 小板时代的参数，
+> 该小板已作废删除，现行板是 10×7 格 / 20mm。
+> 现行方法：eye-in-hand 的 AX=XB，≥10 个姿态、旋转跨至少两个轴，
+> 用 `arm_ik.ArmIK.forward_pose()` 出 `bTg`、`solvePnP` 出 `cTt`，
+> 再跑三项独立验证（站点散差 / hold-out / 物理触碰）。**没通过触碰验证就不算标定成功。**
+
 ```bash
 python3 kunpeng/robot/handeye_calib.py selftest               # 自检正运动学，无需相机
 python3 kunpeng/robot/handeye_calib.py intrinsics --camera 0  # 标定相机内参（640×480）
@@ -317,7 +337,7 @@ python3 kunpeng/robot/handeye_calib.py solve --samples samples.json --out handey
 **模块 E：`kunpeng/robot/voice_gateway.py`（鲲鹏侧语音入口网关，B 项 / 阶段 2，2026-11-14）**
 
 - **① 用了什么语法**：`sys.path.insert` 跨目录复用 `../llm/` 的解析器与 XOR；`enum.Enum` + `@dataclasses.dataclass` 把仲裁判决与结果关进固定集合（`set_estop` 三态让仲裁器保持**纯函数**）；`socketserver.ThreadingTCPServer` + `StreamRequestHandler` + `threading.Lock` 保护跨连接急停标志；`urllib.request` 调 `/api/cmd`；`argparse --apply` 显式开关；纯函数 `normalize_frame()` 还原 shell 字面量 `\r\n`；**11-14 加固**：`_emit()`（`sys.stdout.reconfigure` + `backslashreplace` 兜底）做 locale 无关输出、`_FrameHandler` **先发应答后打日志**，`_match_resume()` / `_match_estop()` 两个纯函数消除短词表子串歧义。
-- **② 为什么这么设计**：做**独立进程**，不改已实机验收的 `web_control.py`、不直连串口（串口由它独占，第二个进程会抢帧），只通过 HTTP 调它已有的 `/api/cmd` ⇒ 删掉即完整回滚。**本地仲裁器白名单只授权 `HOME/STOP/RESUME`** 三个固件原生无参数命令字，从根上不需要软限位裁剪 / `to_pulses()` 反解 / `SAG_DZ` 净空折算；`PICK/PLACE/MOVE_*` 拒、`LOOK` 为 NOOP，落实「LLM 只提议、本地仲裁器才授权」。**默认 dry-run**，`--apply` 才真下发。急停文本匹配放在意图解析之前，且 `$ESTOP*CK` 走快速通道。规范定义：协议适配层（Gateway / Anti-Corruption Layer）+ 本地仲裁器。
+- **② 为什么这么设计**：做**独立进程**，不改已实机验收的 `web_control.py`、不直连串口（串口由它独占，第二个进程会抢帧），只通过 HTTP 调它已有的 `/api/cmd` ⇒ 删掉即完整回滚。**本地仲裁器白名单只授权 `ARM,HOME` / `ARM,STOP` / `ARM,RESUME`** 三个固件原生无参数命令字，从根上不需要软限位裁剪 / `to_pulses()` 反解 / `SAG_DZ` 净空折算；`PICK/PLACE/MOVE_*` 拒、`LOOK` 为 NOOP，落实「LLM 只提议、本地仲裁器才授权」。**默认 dry-run**，`--apply` 才真下发。急停文本匹配放在意图解析之前，且 `$ESTOP*CK` 走快速通道。规范定义：协议适配层（Gateway / Anti-Corruption Layer）+ 本地仲裁器。
 - **③ 不这么写会怎样**：按路线图原写法下发 `$JOINT` ⇒ 一步踩进脉宽越界 / `to_pulses()` 符号 / 软限位静默夹紧 / 下垂净空折算四个雷区；把归一化塞进底层 `text_gateway.py` ⇒ 牵动它 18 项单测、且纯函数不该替调用方猜格式；多线程急停标志不上锁 ⇒ 并发漏判；只看 `/api/cmd` 的 `ok:true` 不看 `resp` ⇒ 把「写进串口」当成「固件执行成功」；Flask 没起不兜异常 ⇒ 客户端收不到任何应答；**11-14 实测**：板端 `LANG=C` 而输出层假设 UTF-8 ⇒ 中文启动横幅崩服务、`--self-test` rc=1、日志写在应答前把回帧吞掉；短词表裸子串匹配 ⇒ 喊「解除急停」反而再急停一次（均已加固，见 `kunpeng/robot/README.md` G 节与排障第 6、7 条）。
 - ✅ **档位（11-14 16:40 抬，只抬「阶段 2 网关链路」这一条）**：代码 + **38 项本机 unittest 全绿**（含 4 项 ASCII stdout 端到端回归）+ **板端 `--apply` 四层硬判据全绿**（假帧 `$ASR,回初始位*61` → `$OK,HOME*27` → `/api/state` 脉宽回初始位 → 日志 `sent:true` → 肉眼见臂动；记录见 `docs/KunPeng部署与语音网关上板验收.md`）。🔴 **语音入口整体仍 🔶**：`source` 恒 `mock`，没接云端大模型 / ASR（ESP32 已接入但只发链路自检帧）；`$ASR` 帧**语法层**已与 ESP32 本机逐字节对齐、**语义层待 ESP-SR 落地后对齐**；`esp32/` 骨架 11-14 晚已在 PC 上跑通整机 `set-target` + `idf.py build`（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见清单），✅ **11-21 已烧录实机验证**（SoftAP 起、TCP 9000 往返 `$OK`、采音非零；9001 音频上行待验收）；编译通过 ≠ 实机。三行法详解与可粘贴命令见 `kunpeng/robot/README.md` 第十一节 / E、F、G 节，排障见 `docs/排障记录-服务端与IoT.md`（8 条）。
 
@@ -368,8 +388,11 @@ python3 kunpeng/robot/handeye_calib.py solve --samples samples.json --out handey
 
 **串口协议与固件**
 
-- **多串口同时收发时偶发数据错乱**：发送侧双缓冲（活动槽 + 备用槽）在 tx_busy 期间 ISR 写备用槽，主循环搬运与发送前置位存在竞态；搬运与发送前置位两处均用 `__disable_irq`/`__enable_irq` 临界区保护，避免 ISR 误写活动槽或破坏拷贝。
-- **蓝牙指令返回 $ERR,1**：校验码错误；上位机自动计算 XOR 校验码（如 `$MOVE,0,1800*28`），无需手算。
+- **多串口同时收发时偶发数据错乱**：现在 ISR **只收字节、只入队**，应答全部在 ProtocolTask 里组帧发送；
+  发送槽的「占用」判据是「有待发（tx_pending）或正在发（tx_busy）」，入哪个槽、搬运、发送前置位
+  都在 `__disable_irq`/`__enable_irq` 临界区里。历史版本只看 `tx_busy`，两条应答连着入队时前一条会被覆盖
+  （表现就是一台主机假超时），2026-11-28 审查已修掉。
+- **蓝牙指令返回 $ERR,1**：校验码错误；上位机自动计算 XOR 校验码（如 `$MOVE,0,1800*28`），无需手算。串口助手手工调试可**整帧省掉 `*CK`**（`$ARM,J,1,500` + 回车，走免校验分支），但必须带换行、且失去传输错误检测。
 - **编译报 huart2 未定义 / 链接缺少 bt 模块**：`stm32f4xx_it.c` 的 USER CODE Includes 段补 `#include "usart.h"`；bt.c 手动加入 Keil 工程的 Application/User/Core 分组。（`wifi.c` 已于 2026-11-26 删除，USART3 改作总线舵机，报「缺少 wifi 模块」属于旧工程残留，删掉即可。）
 
 ## 演示要点（建议 15 分钟流程）

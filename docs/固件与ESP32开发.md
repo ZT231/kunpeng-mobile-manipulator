@@ -317,7 +317,7 @@ idf.py -p COM7 flash monitor
 | 3 | 最后才进 ESP-SR 命令词（唯一有技术不确定性的一段） | ❌ | 📋 |
 | 4 | IoT 补 ESP32 节点遥测 + eKuiper 告警规则 | ❌ | 🔶 |
 | 5 | J6 限力夹持（原 ACS712 电流方案已废，改 `$ARM,VIN` 电压判据；独立于主线） | ⚠️ 要实机标阈值 | 📋 |
-| **6（最后）** | **底盘实机验收**：Rebuild `RoboticArm_Kunpeng.uvprojx` → ST-LINK 烧 **F407VE** → 跑第五节最小判据 | ✅ **必须烧** | 🔶 Rebuild 0/0 通过（Code=24440），未烧录实机 |
+| **6（最后）** | **底盘实机验收**：Rebuild `RoboticArm_Kunpeng.uvprojx` → ST-LINK 烧 **F407VE** → 跑第五节最小判据 | ✅ **必须烧** | 🔶 Rebuild 0/0 通过（Code=32736；机械臂部分已于 2026-12-01 19:21 烧录实机），底盘动作未验证 |
 
 ---
 
@@ -447,16 +447,16 @@ python3 -u /root/kunpeng_vision/robot/voice_gateway.py --host 0.0.0.0 --port 900
 #### 5.1 烧录
 
 打开 `MDK-ARM/RoboticArm_Kunpeng.uvprojx`，**Rebuild All**，ST-LINK 下载到 **STM32F407VET6**。
-不要找 `car/demo.uvprojx`（已删除）；现行只有底盘（机械臂代码已删），USART1 PA9/PA10 就是统一调试口。
+不要找 `car/demo.uvprojx`（已删除）；现行单块 F407VE 同时跑底盘与六轴总线机械臂，USART1 PA9/PA10 是上位机调试口，USART3 PB10/PB11 是机械臂专用。
 
 #### 5.2 现行最小判据
 
 | # | 发什么 | 期望 |
 |---|---|---|
 | 1 | `$PING*10` | 回 `$OK,PONG*3E` |
-| 2 | `$CAR,ENC*34` | 手转单轮一圈，计数差约 **3960**（13 线则 4680，改 `CHS_ENC_LINES=13`） |
+| 2 | `$CAR,ENC*34` | 回 `$OK,ENC,` + 四路计数；手转单轮一圈，计数差约 **3960**（13 线则 4680，改 `CHS_ENC_LINES=13`） |
 | 3 | `$CAR,RAW,10,0,0,0*09` | A 轮 10% 正转；其余三轮不动 |
-| 4 | `$CAR,WHEEL*2F` | 回 12 个整数（四轮 target/cmd/speed/duty） |
+| 4 | `$CAR,WHEEL*2F` | 回 `$OK,WHEEL,` + 12 个整数（四轮 target/cmd/speed/duty） |
 | 5 | `$CAR,VEL,0.1,0,0,1000*0D` | 前进 0.1m/s，约 1s 后自动停 |
 | 6 | 行进中 `$CAR,STOP*64` | 下一拍（≤20ms）coast |
 | 7 | `$CAR,CLRFAULT*6B` | 仅故障锁存后有效；无故障回 `ERR,5` |
@@ -537,7 +537,7 @@ python3 -u /root/kunpeng_vision/robot/voice_gateway.py --host 0.0.0.0 --port 900
 | 命令词 | 意图 | 后续动作 |
 |---|---|---|
 | 抓取 / 拿起来 | `pick` | `--hover` 定位后下落 |
-| 回原点 | `home` | `JOINT,1580,1900,2400,700,1450,1500` |
+| 回原点 | `home` | `ARM,HOME`（六轴回零位 475/514/289/677/465/681） |
 | 左移 / 右移 | `move` + `qualifier` | J1 ±Δ |
 | 抬高 / 降低 | `z_up` / `z_down` | `--hover` ±Δ |
 | 停 | `stop` | 冻结输出（复用 ESTOP 语义） |
@@ -605,15 +605,15 @@ python3 -u /root/kunpeng_vision/robot/voice_gateway.py --host 0.0.0.0 --port 900
 
 ### 七、下一步（按顺序，不要跳跃）
 
-> 🔴 **2026-11-24 底盘口径**：旧 `car/`（L9110S + F407ZE）已删除；现行只有**单块 F407VE**
-> （底盘独占，机械臂代码已删），不再有“第二块底盘板 + 第二路 USB-TTL”。底盘验收见第五节。
+> 🔴 **2026-12-01 单板口径**：旧 `car/`（L9110S + F407ZE）已删除；现行只有**单块 F407VE**
+> （同时跑底盘与六轴总线机械臂），不再有“第二块底盘板 + 第二路 USB-TTL”。底盘验收见第五节。
 
 1. ✅ **阶段 2 已完成并封板（11-14 16:40）**：`voice_gateway.py` + 38 项单测全绿 + **板端 `--apply` 四层硬判据全绿**（喂假帧 ⇒ 臂真的动、`PICK` 被拒 `ERR,3`、急停冻结/恢复、`解除急停` 加固项实机通过），阶段 2 网关链路档位 🔶→✅（只抬这一条）。👉 实跑记录表见 `docs/KunPeng部署与语音网关上板验收.md`。🔴 **语音入口整体仍 🔶**。
 2. **（现在优先）接入 ESP32-S3**：骨架 `idf.py build` → TCP 上行 → 帧草案实机对齐。**本轮本机实证**：C 侧 `protocol.c` 封帧与 Python 侧逐字节 **5/5 一致**（含 UTF-8 中文）；但骨架自检帧 `$ASR,mic_ok*50` 与 `$ASR,home*63` 会被判 `$ERR,2` ⇒ 先用 `$ESTOP*5D`/`$RESUME*19` 纯 ASCII 快速通道验链路，且网关须 `--host 0.0.0.0`。详见 `docs/固件与ESP32开发.md` 第三、四节。🔴 **不用装 ESP-IDF**：11-14 17:38 核对确认 PC 上已有完整 **v5.5.5**（`D:\ESP32\Espressif`，EIM 安装，纯 ASCII 路径合规），直接开 **ESP-IDF PowerShell 快捷方式**即可；**别在 Git Bash 里跑**（实测被官方拒 `MSys/Mingw is no longer supported`）。唯一前置是**中文工程路径** ⇒ 先拷到 `D:\esp\s3_voice` 再 build（11-14 晚已照此跑通整机 build，`BUILD_RC=0`）。完整核对 / 指令 → `docs/固件与ESP32开发.md`。
    ✅ **11-14 晚已落地**：`esp32/main/tcp_client.c/.h`（新）+ 覆写 `main.c` / `CMakeLists.txt`（自检帧改 `$ESTOP/$RESUME`、中文帧 `SEND_CN_HOME_FRAME=0` 安全闸门、`REQUIRES lwip`）；本机帧/网关语义实证 **`PASS=24 FAIL=0`**；PC 上 `set-target esp32s3`（**rc=0**）+ 整机 `idf.py build` **并回读确认通过**（**`BUILD_RC=0` / `Project build complete` / 产物 4 件齐全 / `tcp_client.c` 链接成功**，证据见 `docs/固件与ESP32开发.md` 第一节）。✅ 11-21 已烧录实机验证（SoftAP/TCP 9000/采音）；语音识别仍未接，语音入口整体仍 🔶。；明天照跑清单独成一份 → `docs/固件与ESP32开发.md`。
 3. 阶段 0~1 钉死「帧真的从 ESP32 发出来了」→ **最后才进 ESP-SR**（阶段 3~4，唯一有技术不确定性的一段）。
 4. 阶段 5~6：ESP32 遥测进 EMQX + eKuiper 告警规则，让支柱 ③ 覆盖三节点。
-5. ⚠️ **ACS712 限力夹持（历史，已废弃）**：机械臂代码已于 2026-11-24 删除，`docs/末端执行器-舵机标定与限力夹持.md` 亦已删除。
+5. ⚠️ **ACS712 限力夹持（历史，已废弃）**：这套方案建立在 PCA9685 PWM 机械臂上，那批代码已于 2026-11-24 删除（11-26 已用总线舵机重建），`docs/末端执行器-舵机标定与限力夹持.md` 亦已删除；现行替代思路是用 `$ARM,VIN` 电压判据（见第 5 项）。
 6. 🔴 **（最后）底盘实机验收**：Rebuild `MDK-ARM/RoboticArm_Kunpeng.uvprojx` → ST-LINK 烧 **F407VE** → 跑第五节的 `$PING/$CAR,ENC/$CAR,RAW/$CAR,WHEEL/$CAR,VEL/$CAR,STOP`。不再有旧 `car/` 4 条判据，也没有第二路 USB-TTL。
 
 ---
@@ -888,7 +888,7 @@ python3 check_esp32_link.py --uart-log uart.txt --gw-log gw.log --probe-out prob
 
 只有**链路四层全绿**后，才考虑这一步。三条前提缺一不可：
 
-1. 臂已摆 **C 姿态**，脉宽 `1636,1470,2177,1106,1450,1567`（下发 curl 见 `kunpeng/robot/README.md`），**周围无人**；
+1. 臂已摆离零位（用 `$ARM,POS` 发一条偏离零位的目标即可，见 `docs/机械臂-总线舵机接线与$ARM命令.md`），**周围无人**；
 2. 鲲鹏网关切到 `--apply`（此时中文帧才会真下发 `HOME`）：
    ```bash
    pkill -f voice_gateway.py
@@ -899,7 +899,7 @@ python3 check_esp32_link.py --uart-log uart.txt --gw-log gw.log --probe-out prob
    `"ASR,\345\233\236\345\210\235\345\247\213\344\275\215"` ⇒ `$ASR,回初始位*61\r\n` ⇒ `$OK,HOME*27`。
 
 加试判据（沿用阶段 2 已实机验收的四层）：① 应答 `$OK,HOME*27` ② 日志 `payload=HOME` / `sent:true` / `apply:true`
-③ `/api/state` 脉宽从 C 姿态变初始位 `1580,1900,2400,700,1450,1500`
+③ `/api/state` 的六路位置从偏离态回到零位 `475,514,289,677,465,681`
 ④ **肉眼看到臂从 C 姿态收回初始位**。
 
 🔴 **收尾（必做）**：断电前把臂回初始位、停掉 `--apply` 网关；中文帧宏改回 `0` 再重烧，避免下次上电误触发。
