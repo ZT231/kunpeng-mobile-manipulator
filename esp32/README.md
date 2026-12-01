@@ -83,7 +83,7 @@ ESP32 侧 11-14 晚补上了 **Wi-Fi TCP 上行层**（`tcp_client.c/.h` + `main
 
 ## 五、和现有代码的对接点
 
-- 统一串口帧：`$<CMD>[,<ARG>...]*<CK>\r\n`，CK = payload 逐**字节** XOR、2 位大写 HEX。真源 `Core/Src/uart_protocol.c`（`proto_send_frame()` / `proto_parse_frame()`）；Python 侧参照 `kunpeng/llm/text_gateway.py` 的 `xor_checksum()`。
+- 统一串口帧：`$<CMD>[,<ARG>...]*<CK>\r\n`，CK = payload 逐**字节** XOR、2 位大写 HEX。真源 `Core/Src/uart_protocol.c`（`proto_send_frame()` / `proto_parse_buffer()`）；Python 侧参照 `kunpeng/llm/text_gateway.py` 的 `xor_checksum()`。
 - S2 实机锚点帧：`$PING*10` → `$OK,PONG*3E`（`"PING"` XOR = `0x10`、`"OK,PONG"` XOR = `0x3E`）。任何新实现先拿这两帧反查，别自己手算。
 - 文本入口草案帧：`$ASR,<文本>*<CK>\r\n`（`text_gateway.py` 建议）。🔴 这是**建议草案**，不是 STM32 ↔ 鲲鹏 `$JOINT` 链路，不进 `uart_protocol.c`；**语法层 11-14 晚已与 ESP32 `protocol.c` 本机逐字节对齐，语义层实机对齐待明天**、未接真串口。
 - 通信方式**已选 Wi-Fi TCP**：`tcp_client.c` 作为 BSD socket 客户端连鲲鹏 `:9000`，一次一连接发一帧收一应答（见下文三行法）。串口方案（ESP32 UART ↔ 鲲鹏 USB-TTL）留作备选，未实现。🔴 网关默认 bind `127.0.0.1` ⇒ **必须 `--host 0.0.0.0`**，否则外部连不上。

@@ -11,7 +11,7 @@
  *   收方重算一遍，对不上就说明传错了，整帧丢掉。
  * 【规范定义】帧格式 $<CMD>[,<ARG>...]*<CK>\r\n
  *   CK = payload（'$' 与 '*' 之间）所有字节逐字节 XOR，结果写成 2 位大写 HEX。
- *   真源：Core/Src/uart_protocol.c 的 proto_send_frame() / proto_parse_frame()。
+ *   真源：Core/Src/uart_protocol.c 的 proto_send_frame() / proto_parse_buffer()。
  *   Python 侧对照：kunpeng/llm/text_gateway.py 的 xor_checksum()。
  *
  * 🔴 跨语言坑（docs/排障记录-服务端与IoT.md 第 2 条）：XOR 定义在**字节序列**上。
