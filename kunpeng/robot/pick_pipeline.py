@@ -234,7 +234,7 @@ def check_eye_ready(api_base):
     """确认眼在手链路启用、且标定不是占位数据。返回 (info, plane_z_default)。
 
     🔴 占位数据必须拒绝：`camera_intrinsics.json` / `handeye_X.json` 里如果还是
-       gen_placeholder_calib.py 生成的假值，算出来的坐标"看起来很正常"，
+       占位假值（文件里带 `placeholder: true`），算出来的坐标"看起来很正常"，
        但偏十几厘米。这类错误比直接报错危险一百倍 —— 所以宁可不抓。
     """
     got = http_json(api_base + "/api/ik/eye")
@@ -245,7 +245,7 @@ def check_eye_ready(api_base):
                     % (info.get("error") or "启动参数缺 --eye-in-hand"))
     if info.get("placeholder"):
         raise Fatal("🔴 标定数据是占位值（flag=%s），坐标不代表真实精度。\n"
-                    "  ⇒ 先做实标：handeye_calib.py collect / solve，"
+                    "  ⇒ 先做实标：handeye_collect.py --stations stations_he.json --write，"
                     "再把 handeye_X.json 换掉" % info.get("flag"))
     return info, got.get("plane_z")
 
@@ -711,7 +711,7 @@ def self_test():
     real_http = http_json
     try:
         http_json = fake_http
-        loc = locate_object("http://x", (100, 200, 300, 400), (460, 514, 516, 502, 494, 674))
+        loc = locate_object("http://x", (100, 200, 300, 400), (475, 514, 289, 677, 465, 681))
         assert abs(loc["x"] - 13.0) < 1e-9, loc
         assert abs(loc["y"] - 20.0) < 1e-9, loc
         assert abs(loc["span_cm"] - 6.0) < 1e-9, loc
@@ -726,7 +726,7 @@ def self_test():
 
         http_json = fake_far
         try:
-            locate_object("http://x", (100, 200, 300, 400), (460, 514, 516, 502, 494, 674))
+            locate_object("http://x", (100, 200, 300, 400), (475, 514, 289, 677, 465, 681))
             raise AssertionError("宽度 50cm 居然没被拒绝")
         except Rejected:
             pass
@@ -809,7 +809,7 @@ def build_parser():
     g5.add_argument("--save-frame", default="", help="把决策用的那一帧存成 jpg")
     g5.add_argument("--dynamic-grip", action="store_true",
                     help="合爪改用电压判据（grip_until_contact）当场决定夹持位置，"
-                         "不再用写死的全闭 674。需要 $ARM,VIN 电压堵转阈值已标定")
+                         "不再用写死的全闭 681。需要 $ARM,VIN 电压堵转阈值已标定")
     g5.add_argument("--keep-proxy", action="store_true",
                     help="保留系统代理（默认强制直连；只有调云端 VLM 时才需要）")
     return p

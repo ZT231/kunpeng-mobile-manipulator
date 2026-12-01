@@ -6,7 +6,10 @@
     python -m kunpeng.vision.orbbec.cli snap --out ./dcw_snap
     python -m kunpeng.vision.orbbec.cli stream --seconds 10
     python -m kunpeng.vision.orbbec.cli demo --color red
-    python -m kunpeng.vision.orbbec.cli calib --cols 9 --rows 6 --square 0.02 --count 15
+    python -m kunpeng.vision.orbbec.cli calib --cols 9 --rows 6 --square 0.0082 --count 15
+
+🔴 --square 按实物量：本站棋盘格 9×6 内角点、图案区 82mm×57mm（10×7 格）⇒ 8.2mm。
+   填 0.02 会让内参外参的尺度错 2.4 倍。
 """
 import argparse
 import os

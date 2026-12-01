@@ -19,8 +19,8 @@ text_gateway.py —— 阶段 2 补充：模拟 ESP32-S3 串口文本入口（�
   - ASR = Automatic Speech Recognition，语音识别结果；用命令字而不是裸文本，
     是为了将来能扩展 $WAKE / $STATUS 等，也和项目统一帧协议一致。
   - CK = payload（'$' 与 '*' 之间）**所有字节**逐字节 XOR，2 位大写十六进制。
-    依据：Core/Src/uart_protocol.c L20-21 帧注释、L98-133 proto_send_frame
-    发包、L522-526 proto_parse_frame 收包校验，三处完全一致。
+    依据：Core/Src/uart_protocol.c 头部帧格式注释、proto_send_frame() 发包、
+    proto_parse_buffer() 收包校验，三处定义完全一致（函数会随重构挪行，以函数名为准）。
   - 实机锚点（S2 已实证）：`$PING*10` → `$OK,PONG*3E`，
     本文件 --self-test 用这两帧反查 XOR 实现，不是自说自话。
 

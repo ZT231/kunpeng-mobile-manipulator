@@ -7,7 +7,7 @@
     **HTTP 这一层的契约**：字段名、返回结构、ok=false 怎么传、clamped 怎么报。
     这些只有真的发一次请求才能验出来。所以这里起两个 stdlib http.server：
         · 假 detector（8081）：/observe 返回合成的候选与画面尺寸
-        · 假 Flask  （5001）：/api/state、/api/ik/eye、/api/ik/eye/solve、/api/cmd
+        · 假 Flask  （5001）：/api/state、/api/ik/eye、/api/ik/eye/solve、/api/cmd、/api/move
     然后让 pick_pipeline 走完整条路（总线 $ARM 协议：positions 0~1000）。
 
 🔴 关键设计：假服务的「故障开关」是模块级变量（_S.xxx），每个用例改它，
@@ -40,11 +40,12 @@ class World(object):
 
     def reset(self):
         # 6 路位置（总线舵机 0~1000）：六轴零位
-        self.positions = [460, 514, 516, 502, 494, 674]
+        self.positions = [475, 514, 289, 677, 465, 681]
         self.eye_enabled = True
         self.placeholder = False
         self.solve_mode = "normal"        # normal / clamped
         self.cmds = []                    # 收到的 /api/cmd payload
+        self.moves = []                   # 收到的 /api/move 目标位置（run_plan 真正走的口）
         self.observe_calls = 0
         self.solve_calls = 0
         self.detections = [
@@ -114,6 +115,11 @@ class FlaskHandler(BaseHTTPRequestHandler):
                 # 模拟舵机立刻到位：把"当前位置"改成目标值。
                 _S.positions = [int(v) for v in parts[2:]]
                 self._json({"ok": True, "resp": "OK"})
+        elif self.path == "/api/move":
+            # action_primitives.move_to 走的闭环下发口：记下目标，模拟「一拍到位」并回实际位置
+            _S.moves.append([int(p) for p in data.get("positions", [])])
+            _S.positions = list(_S.moves[-1])
+            self._json({"ok": True, "got": list(_S.positions)})
         else:
             self._json({"ok": False, "error": "not found"}, 404)
 
@@ -174,15 +180,12 @@ def run_pipeline(instruction, extra=()):
     return code, buf.getvalue()
 
 
-def check_arm_payload(payload):
-    """校验一条 ARM,POS 命令：6 个数、全在软限位内。"""
-    parts = payload.split(",")
-    assert parts[0] == "ARM" and parts[1] == "POS", payload
-    assert len(parts) == 8, payload
-    vals = [int(v) for v in parts[2:]]
+def check_positions(vals):
+    """校验一条下发目标：6 个数、全在软限位内。"""
+    assert len(vals) == 6, vals
     for i, v in enumerate(vals):
         lo, hi = pp.ap.SAFE_LIMITS[i]
-        assert lo <= v <= hi, (payload, i, v, lo, hi)
+        assert lo <= v <= hi, (i, v, lo, hi)
     return vals
 
 
@@ -194,7 +197,7 @@ def case_dry_run_makes_no_command():
     _S.reset()
     code, out = run_pipeline("把杯子抓起来", ["--dry-run"])
     assert code == 0, "返回码 %s\n%s" % (code, out)
-    assert _S.cmds == [], "dry-run 居然发了命令：%s" % (_S.cmds,)
+    assert not _S.cmds and not _S.moves, "dry-run 居然发了命令：%s / %s" % (_S.cmds, _S.moves)
     assert "底面中心" in out, out
     assert "dry-run" in out, out
     assert _S.observe_calls == 1 and _S.solve_calls == 2, (_S.observe_calls, _S.solve_calls)
@@ -202,19 +205,19 @@ def case_dry_run_makes_no_command():
 
 
 def case_yes_sends_4_arm():
-    """② --yes：发 4 条 ARM,POS，格式和软限位都必须对。"""
+    """② --yes：发 4 条闭环下发（/api/move），6 路目标和软限位都必须对。"""
     _S.reset()
     code, out = run_pipeline("把杯子抓起来", ["--yes"])
     assert code == 0, "返回码 %s\n%s" % (code, out)
-    assert len(_S.cmds) == 4, _S.cmds
-    vals = [check_arm_payload(p) for p in _S.cmds]
+    assert len(_S.moves) == 4, _S.moves
+    vals = [check_positions(v) for v in _S.moves]
     # 抓取序列：接近 / 下降 / 合爪 / 抬起。合爪那步 J6 必须是闭合值。
     assert vals[2][5] == pp.ap.JAW_CLOSE, vals[2]
     assert vals[0][5] == pp.ap.JAW_OPEN, vals[0]
     # 接近点和下降点高度不同（J4 变），合爪和下降点同高
     assert vals[0][3] != vals[1][3], vals
     assert vals[1][3] == vals[2][3], vals
-    print("  ② --yes：4 条 ARM,POS 全合规，J6 先开后合、接近点高于抓取点 ✓")
+    print("  ② --yes：4 条闭环下发全合规，J6 先开后合、接近点高于抓取点 ✓")
 
 
 def case_with_place_sends_8():
@@ -222,10 +225,10 @@ def case_with_place_sends_8():
     _S.reset()
     code, out = run_pipeline("把杯子抓起来", ["--yes", "--place-x", "5", "--place-y", "12"])
     assert code == 0, "返回码 %s\n%s" % (code, out)
-    assert len(_S.cmds) == 8, len(_S.cmds)
-    vals = [check_arm_payload(p) for p in _S.cmds]
+    assert len(_S.moves) == 8, len(_S.moves)
+    vals = [check_positions(v) for v in _S.moves]
     assert vals[-1][5] == pp.ap.JAW_OPEN, vals[-1]
-    print("  ③ 带放置：8 条 ARM,POS，末步张爪 ✓")
+    print("  ③ 带放置：8 条闭环下发，末步张爪 ✓")
 
 
 def case_person_blocks():
@@ -239,7 +242,7 @@ def case_person_blocks():
     ]
     code, out = run_pipeline("把杯子抓起来", ["--yes"])
     assert code == 11, "返回码 %s\n%s" % (code, out)
-    assert _S.cmds == [], _S.cmds
+    assert not _S.cmds and not _S.moves, (_S.cmds, _S.moves)
     assert _S.solve_calls == 0, "拒绝了还去解算：%d" % _S.solve_calls
     print("  ④ 人手重叠：返回 11、0 次定位、0 条命令 ✓")
 
@@ -253,7 +256,7 @@ def case_edge_blocks():
     ]
     code, out = run_pipeline("把杯子抓起来", ["--yes"])
     assert code == 11, "返回码 %s\n%s" % (code, out)
-    assert _S.cmds == [] and _S.solve_calls == 0
+    assert not _S.cmds and not _S.moves and _S.solve_calls == 0
     print("  ⑤ 目标贴边：返回 11、0 次定位、0 条命令 ✓")
 
 
@@ -263,7 +266,7 @@ def case_clamped_blocks():
     _S.solve_mode = "clamped"
     code, out = run_pipeline("把杯子抓起来", ["--yes"])
     assert code == 13, "返回码 %s\n%s" % (code, out)
-    assert _S.cmds == [], _S.cmds
+    assert not _S.cmds and not _S.moves, (_S.cmds, _S.moves)
     assert "越界" in out, out
     print("  ⑥ 逆解越界：返回 13、0 条命令 ✓")
 
@@ -298,7 +301,7 @@ def case_not_pick_blocks():
     finally:
         pp.vd.MockBackend = real
     assert code == 10, "返回码 %s\n%s" % (code, out)
-    assert _S.cmds == [], _S.cmds
+    assert not _S.cmds and not _S.moves, (_S.cmds, _S.moves)
     print("  ⑧ 非 pick 结论：返回 10、0 条命令 ✓")
 
 

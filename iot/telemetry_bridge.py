@@ -176,15 +176,15 @@ def make_client(broker, port):
 
 def self_test():
     """纯逻辑自测：喂假数据，逐个字段检查 build_payload，不联网、不依赖 paho。"""
-    state = {"ok": True, "positions": [460, 514, 516, 502, 494, 674]}
+    state = {"ok": True, "positions": [475, 514, 289, 677, 465, 681]}
     det = {"ok": True, "data": {"frame_id": 1238,
                                 "detections": [{"label": "book"}, {"label": "banana"}]}}
     cfg = {"ok": True, "mode": "serial", "baud": 115200, "camera_on": False}
     p = build_payload(state, det, cfg)
     assert p["deviceId"] == DEVICE_ID, "deviceId"
-    assert p["positions"] == [460, 514, 516, 502, 494, 674], "positions"
+    assert p["positions"] == [475, 514, 289, 677, 465, 681], "positions"
     # 阶段 1.2：六个标量必须和 positions 数组逐位对上，写串了看板曲线就是错的
-    assert [p["j%d" % i] for i in range(1, 7)] == [460, 514, 516, 502, 494, 674], "j1~j6"
+    assert [p["j%d" % i] for i in range(1, 7)] == [475, 514, 289, 677, 465, 681], "j1~j6"
     assert p["frame_id"] == 1238, "frame_id"
     assert p["det_count"] == 2, "det_count"
     assert p["mode"] == "serial", "mode"

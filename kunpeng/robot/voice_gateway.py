@@ -23,7 +23,8 @@ voice_gateway.py —— 鲲鹏侧语音入口网关（阶段 2 / B 项，2026-11
 
 🔴 为什么只发 HOME / STOP / RESUME 三个命令字（最重要的一条架构判断）：
   固件 `Core/Src/arm_robot.c` 总线舵机命令层支持 $ARM,READ/$ARM,POS/$ARM,HOME/$ARM,STOP/$ARM,RESUME 等，
-  且都回 `OK`。这三个命令字**不带任何数值参数** ⇒ 从根上不需要「软限位裁剪 / to_positions()
+  成功都回 `OK,...`（带子命令后缀，如 `OK,ARM,HOME,1000`）；HOME 还要等六轴回读验证完才回帧。
+  这三个命令字**不带任何数值参数** ⇒ 从根上不需要「软限位裁剪 / to_positions()
   反解校验 / 重力下垂净空折算」，也就不会踩项目里那些「静默夹紧」「算错符号」的坑。
   意图层的 PICK / PLACE / MOVE_LEFT / MOVE_RIGHT 一律**不授权**：
     - PICK/PLACE：需要先定位 + 抓取序列（未实现），且涉及下降高度净空闸门；
@@ -38,7 +39,12 @@ voice_gateway.py —— 鲲鹏侧语音入口网关（阶段 2 / B 项，2026-11
      （假帧 `$ASR,回初始位*61` → `$OK,ARM,HOME*27` → `/api/state` 位置回初始位 → 日志 `sent:true` → 肉眼见臂动），
      记录见 `docs/上板验收-语音网关阶段2.md`。🔴 但**语音入口整体仍 🔶**：ESP32 已烧录实机（TCP 9000/采音），
      帧草案未与 ESP32 对齐，**不许写成「语音控制已实现 / 语音→动作闭环 / 已接 ESP32」**；
-  4) 急停只在**网关层**冻结后续下发，并转发 `$ARM,STOP` 给固件；位置反馈由 $ARM,READ 提供。
+  4) 急停在**网关层**冻结后续下发（`_frozen`），并把 `$ARM,STOP` 转发给固件让六轴原地停；
+     位置反馈由 $ARM,READ 提供。固件侧现已支持**运动中 STOP**：收帧是深度 4 环形队列，
+     `arm_wait_job` 每 20ms 泵一次队列，STOP 最坏 ~20ms 下发停帧；被它打断的运动命令回 `ERR,4`
+     （v2 起带回显：`$ERR,4,ARM,POS,…`，谁的错一目了然，多控制源不会互相认领），
+     STOP 自己回 `OK,ARM,STOP`。所以「急停」现在是「不再下发新动作 + 当前动作 ~20ms 内停住」，
+     不是「当前这条走完才停」。
 
 🔴 11-14 代码审查加固（两处「本机 UTF-8 测不出、上板 LANG=C 才炸」的真问题）：
   a) **locale 无关输出**：板端 `LANG=C` / `PYTHONIOENCODING=ascii` 时，
@@ -140,10 +146,10 @@ DEFAULT_BASE_URL = "http://127.0.0.1:5000"
 HTTP_TIMEOUT_S = 5.0
 MAX_FRAME_BYTES = 256               # 超长帧直接拒，别让一个坏客户端把缓冲撑爆
 
-# 总线舵机 $ARM 命令字（arm_robot.c，POS/J/HOME 只投作业立刻回 OK）
+# 总线舵机 $ARM 命令字（arm_robot.c：POS/J/HOME 回读确认后才回 OK，约 100ms 起）
 CMD_HOME = "ARM,HOME"
-CMD_STOP = "ARM,STOP"        # = ESTOP，冻结输出，仅 RESUME 可解除
-CMD_RESUME = "ARM,RESUME"
+CMD_STOP = "ARM,STOP"        # 六轴「暂停」：舵机保留目标、原地停住；ARM,RESUME 继续走
+CMD_RESUME = "ARM,RESUME"    # 只解除「暂停」，不解除过温锁停（那个要 $ARM,CLRFAULT）
 
 # 急停 / 恢复词：🔴 故意放在**意图解析之前**做文本匹配。
 # 急停必须最快，不能等一个可能返回 unknown 的翻译员慢慢查表。
@@ -377,7 +383,10 @@ def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=HTTP_TIMEOUT_S):
     """把固件命令字发给已实机验收的网页服务，并检查固件回执（会碰硬件）。
 
     🔴 为什么必须看 resp：`/api/cmd` 的 `ok:true` 只代表「串口写进去了」，
-    固件真正执行结果在 `resp` 里（OK / ERR,2 未知命令 / ERR,4 急停中）。
+    固件真正执行结果在 `resp` 里（`OK,...` / `ERR,2,<回显>` 未知命令 / `ERR,3,<回显>` 参数错 /
+    `ERR,4,<回显>` 忙或作业未完成 / `ERR,5,<回显>` 故障 / `ERR,6,<回显>` 舵机总线无应答 /
+    `ERR,7,<回显>` 在线但没动）。v2 的 ERR 会把你的命令原文回显在后面，所以
+    `startswith("OK")` 判成功、其余一律当失败，是本层唯一要做的判断。
     只判 ok 不看 resp，就会把「帧格式写错」当成「执行成功」——
     这条与 `action_primitives.send_joint()` 是同一套口径。
     """
@@ -394,7 +403,8 @@ def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=HTTP_TIMEOUT_S):
     if not got.get("ok"):
         raise RuntimeError("下发失败：%s" % got.get("error", got))
     ack = (got.get("resp") or "").strip()
-    if ack != "OK":
+    # 固件成功回的是 `OK,ARM,HOME,<ms>` / `OK,ARM,STOP`（都带后缀，不是裸 OK），只能判前缀
+    if not ack.startswith("OK"):
         raise RuntimeError("固件拒绝执行（resp=%r），命令字 = %s" % (ack, payload))
     return ack
 

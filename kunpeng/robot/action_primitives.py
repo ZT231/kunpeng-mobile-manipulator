@@ -55,27 +55,33 @@ BASE_URL = "http://127.0.0.1:5000"
 
 JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6")
 
-# 🔴 总线舵机软限位（位置 0~1000）。J6 已实测（300~674）；J1~J5 暂用驱动安全限位
-#    10~990 占位，装机标定后按机械行程收紧，并同步 servo_bus.h 与 web_control.py 的 POS_RANGES。
+# 🔴 总线舵机软限位（位置 0~1000）。J6 实测 300~681；
+#    J1~J5 暂用驱动安全限位 10~990 占位，装机标定后按机械行程收紧，并同步 servo_bus.h 与 web_control.py 的 POS_RANGES。
 SAFE_LIMITS = (
     (10, 990),   # J1 基座回转（待标定）
     (10, 990),   # J2 大臂（待标定）
     (10, 990),   # J3 小臂（待标定）
     (10, 990),   # J4 腕俯仰（待标定）
     (10, 990),   # J5 腕回转（待标定）
-    (300, 674),  # J6 夹爪（2026-11-26 实测：全张=300，全闭=674）
+    (300, 681),  # J6 夹爪（2026-12-01 换齿位后实测：全张=300，全闭=681）
 )
 
-# 初始位 = 六轴零位（pos_zero，2026-11-26 实测：整臂竖直矗立、面朝正前、J6 闭合）
-HOME_POSITIONS = (460, 514, 516, 502, 494, 674)
+# 初始位 = 六轴零位（pos_zero）。2026-12-01 第二次换齿位后重标，来源 $ARM,READ 回包
+#   OK,POS,475,514,289,677,465,681（整臂摆到完全直立后读回）。
+#   J1 475（2026-11-30 二次修正）、J2 514（竖直）、J3 289、J4 677、J5 465、J6 681。
+#   ⚠️ 舵机内部角度偏差方案（CMD 17 / $ARM,SOFF）已于 2026-12-01 证伪并废弃：
+#      写 J3 +125 / J4 -125 后两次断电重启都被清零，该命令只写 RAM、不落 EEPROM。
+#      现所有轴偏差保持 0（J5 历史 -10 除外），零位一律靠物理换齿位得到。
+#      必须与 servo_bus.h 的 SB_HOME_POS_LIST、web_control.py 的 POS_RANGES、arm_params.json 同步。
+HOME_POSITIONS = (475, 514, 289, 677, 465, 681)
 
 # J6 夹爪工作点（总线舵机，位置 0~1000）：
-#   JAW_OPEN=300 全张；JAW_CLOSED_MAX=674 全闭（软限位）。
+#   JAW_OPEN=300 全张；JAW_CLOSED_MAX=681 全闭（软限位实测值）。
 #   ⚠️ 旧 PWM 臂的「固定抓取闭合点 1550（≈3.8cm 瓶）」已作废：总线柔性夹爪按物体宽度
 #   动态决定闭合点（$ARM,J,6,<目标> 走位置堵转自适应），不再预设固定 JAW_CLOSE。
 JAW_OPEN = 300
-JAW_CLOSE = 674          # 仅作「默认全闭」占位；真实抓取闭合点由调用方按物体宽度给
-JAW_CLOSED_MAX = 674     # 完全闭合（软限位上限）
+JAW_CLOSE = 681          # 仅作「默认全闭」占位；真实抓取闭合点由调用方按物体宽度给
+JAW_CLOSED_MAX = 681     # 完全闭合（软限位上限）
 
 # 到位判据：6 路位置与目标的差都 ≤ 这个值就算到了（8 位置单位 ≈ 2°）。
 ARRIVE_TOL_POS = 8
@@ -155,7 +161,9 @@ def send_joint(target, timeout=5.0):
     """发一条 $ARM,POS（6 路位置）并检查固件回执是否为 OK。
 
     🔴 为什么必须看 resp：/api/cmd 的 ok:true 只代表「串口写进去了」，
-    固件真正执行结果在 resp 里（OK / ERR,2 未知命令 / ERR,3 参数不合法）。
+    固件真正执行结果在 resp 里。固件成功回的是 `OK,ARM,POS,<ms>`（不是裸 `OK`），
+    所以只能判前缀；失败是 `ERR,<code>[,<请求原文>]`（v2 起带命令回显，一眼能对上是谁那条）：
+      4=忙/超时  5=故障/过温锁停  6=总线无应答  7=在线但位置没动
     只判 ok 不看 resp，就会把「帧格式写错」当成「执行成功」。
     """
     payload = "ARM,POS," + ",".join(str(int(p)) for p in target)
@@ -163,7 +171,7 @@ def send_joint(target, timeout=5.0):
     if not got.get("ok"):
         raise RuntimeError("下发失败：%s" % got.get("error", got))
     resp = (got.get("resp") or "").strip()
-    if resp != "OK":
+    if not resp.startswith("OK"):
         raise RuntimeError("固件拒绝执行（resp=%r），6 路目标 = %s"
                            % (resp, list(target)))
 
@@ -189,13 +197,13 @@ def clip_positions(raw, limits=SAFE_LIMITS):
     return tuple(out), clamped
 
 
-def jaw_for_width(width_cm, grip_ref_positions=674, ref_cm=0.0,
+def jaw_for_width(width_cm, grip_ref_positions=681, ref_cm=0.0,
                   pos_per_cm=None, margin_pos=10):
     """按物体宽度估 J6 夹持位置（两个实测点线性插值）。
 
     🔴 总线舵机下此标定失效、待实机重录：旧 PWM 臂标定是
       J6=950↔开口 6.8cm、J6=1500↔约 3.8cm、斜率 185 µs/cm，
-      与总线位置 300（全张）~674（全闭）无对应关系。
+      与总线位置 300（全张）~681（全闭）无对应关系。
     方向一致：J6 位置越大＝越闭合。
     重录后调用：jaw_for_width(width, grip_ref_positions=<闭合点位置>,
                               ref_cm=<闭合点开口 cm>, pos_per_cm=<位置/cm>)
@@ -363,12 +371,31 @@ def plan_home():
 # ---------------------------------------------------------------------------
 # 执行层：这里才开始真的动臂
 # ---------------------------------------------------------------------------
+def move_to(target, timeout=25.0):
+    """下发 6 路位置并**闭环纠偏**，返回 (实际位置 tuple, 是否收敛)。
+
+    为什么不能再用 send_joint + wait_arrive：wait_arrive 只会"等"，等到的是
+    带偏置的结果 —— 总线舵机的实际落位与指令之间有一个随姿态变化的偏置
+    （实测 J2 每次少 5~9、J3 有时多 11；1 个位置单位 ≈0.24°，在 25cm 半径上
+    就是 1mm，几个关节叠加就是 1~2cm）。这正是"定位没差、抓取却差 2cm"的根因。
+
+    纠偏逻辑只有一份，在 web_control._move_verified 里，本函数通过 /api/move
+    走那条路（HTTP 层只跟 Flask 说话，与 send_joint 同一套约定）。
+    """
+    got = _post_json("/api/move", {"positions": [int(p) for p in target]},
+                     timeout=timeout)
+    actual = got.get("got") or got.get("state_positions") or []
+    if not (isinstance(actual, list) and len(actual) == 6):
+        raise RuntimeError("闭环下发返回的实际位置异常：%r" % (got,))
+    return tuple(int(p) for p in actual), bool(got.get("ok"))
+
+
 def wait_arrive(target, timeout=None, tol=ARRIVE_TOL_POS, check_j6=False,
                 poll=0.1):
     """轮询 /api/state 直到 6 路位置都接近 target，返回实际读数。
 
     🔴 check_j6=False 是有意为之：夹爪夹住物体后舵机堵转，
-    位置可能永远到不了全闭 674。若把 J6 计入判据，
+    位置可能永远到不了全闭 681。若把 J6 计入判据，
     每次成功抓取都会被判成「超时失败」。
 
     返回 (实际位置 tuple, 是否在超时前到位)。
@@ -395,13 +422,13 @@ def wait_jaw(target, timeout=None, tol=60, poll=0.08):
     """等夹爪走到目标位置，返回 (实际位置, 是否接近目标)。
 
     🔴 这个函数**不判失败**，因为到不了是正常的：夹住物体后舵机堵转，
-    J6 会停在半路（比如目标全闭 674 实际停在半路）。所以它的职责只是
+    J6 会停在半路（比如目标全闭 681 实际停在半路）。所以它的职责只是
     「确保爪子真的动过、且给了它足够时间」，而不是精确校验到位。
 
     容差 60 位置单位 比关节的 8 位置单位 宽得多，同理 —— 夹爪本来就不该被当成
     精密定位轴来要求。
 
-    🔴 为什么必须有它：J6 从全张 300 合到全闭 674 有一段行程，
+    🔴 为什么必须有它：J6 从全张 300 合到全闭 681 有一段行程，
     运动时间由 $ARM 命令的 ms 参数决定。如果只靠 wait_arrive（跳过 J6）
     加一个固定 sleep，sleep 短了就会「爪还没夹紧就抬走」，物体直接滑掉。
     """
@@ -431,7 +458,7 @@ def wait_jaw(target, timeout=None, tol=60, poll=0.08):
 VIN_SAMPLES          = 3      # 每次判定读几遍取中位数（接触后单次读数有毛刺）
 GRIP_STEP_COARSE     = 40     # 粗段步长 位置单位：离接触还远，走快点省时间
 GRIP_STEP_FINE       = 15     # 细段步长 位置单位：接近接触区必须小步，别一跨就过
-GRIP_COARSE_UNTIL    = 674    # 🔴 待标定：总线 J6 全闭=674，粗段终点标定后再设
+GRIP_COARSE_UNTIL    = 681    # 🔴 待标定：总线 J6 全闭=681，粗段终点标定后再设
 GRIP_RISE_MV         = None   # 🔴 待标定：「碰上了」弱判据 mV（只记候选点，不停爪）
 GRIP_HOLD_MV         = None   # 🔴 待标定：「夹住了」强判据 mV（到这儿才真停）
 GRIP_PRELOAD         = 40     # 备选：只出现弱信号、始终没到强判据时，再压这么多位置单位
@@ -440,7 +467,7 @@ GRIP_DWELL_COARSE_S  = 0.22
 GRIP_DWELL_FINE_S    = 0.35
 GRIP_MAX_FROM_JUMP   = 80     # 单次 J6 跳变上限，超过就夹回来，防启动瞬态污染判据
 GRIP_SETTLE_S        = 0.35   # 到达起始点后的静置时间（等启动冲击过去再取基线）
-GRIP_MAX_JAW         = 674    # 总线 J6 全闭软限位；扫到这儿还没接触就判「夹空」
+GRIP_MAX_JAW         = 681    # 总线 J6 全闭软限位；扫到这儿还没接触就判「夹空」
 
 
 def _median(vals):
@@ -640,8 +667,9 @@ def run_plan(plan, yes=False, dry_run=False, dynamic_grip=False):
         #    read_state() 会抛 RuntimeError。如果不接住，进程直接退出，
         #    而臂**正停在半路**，人看到的是「程序崩了」而不是「臂停在哪」。
         try:
-            send_joint(step.positions)
-            actual, ok = wait_arrive(step.positions)
+            # 闭环：不是"发完就等"，而是发下去 -> 回读 -> 把残差补回指令 -> 再发。
+            # 只补 J1~J5（夹爪夹住物体会堵转，硬补会往物体里顶）。
+            actual, ok = move_to(step.positions)
         except RuntimeError as exc:
             print("❌ 第 %d 步「%s」通信失败：%s" % (i, step.name, exc), file=sys.stderr)
             print("   臂可能停在半路。先单独跑一次 `state` 看实际位置，"
@@ -761,7 +789,7 @@ def self_test():
     #    而 clip_positions 才是真正干活的那一层，测它更直接。
     raw = (-50, 500, 500, 1200, 500, 800)   # 越界：J1 低于下限、J4/J6 高于上限
     clipped, names = clip_positions(raw)
-    assert clipped == (10, 500, 500, 990, 500, 674), clipped
+    assert clipped == (10, 500, 500, 990, 500, 681), clipped
     assert names == ["J1", "J4", "J6"], names
     # 不越界的输入必须原样返回、且不报任何裁剪
     same, none_clipped = clip_positions(HOME_POSITIONS)

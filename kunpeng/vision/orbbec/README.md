@@ -71,9 +71,12 @@ stream: 27.7 FPS，中心深度 2068~2112 mm 稳定
 所以棋盘标定不是必须的，只在需要**畸变系数**或怀疑内参时才跑：
 
 ```bash
-python3 -m orbbec.cli calib --cols 9 --rows 6 --square 0.02 --count 15 \
+python3 -m orbbec.cli calib --cols 9 --rows 6 --square 0.0082 --count 15 \
     --out camera_intrinsics.json
 ```
+
+> `--square` 按实物量：本站棋盘格 9×6 内角点、图案区 82mm×57mm（10 列 × 7 行方格）
+> ⇒ 82/10 = 8.2mm。旧值 0.02 是早期示例，与实际板不符。
 
 有 JSON 时 `DepthCamera(intrinsics_path=...)` 优先用 JSON，否则用设备内参，
 最后才 FOV 反推兜底（`approx=True`）。

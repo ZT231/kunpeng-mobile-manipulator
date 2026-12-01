@@ -8,13 +8,15 @@
   * WiFi：ESP-01S TCP server（手机/电脑连 ESP 自建热点后直连 192.168.4.1:9000）
 
 帧格式与固件一致：$<CMD>[,<ARG>...]*<CK><CR><LF>，CK 为 $ 与 * 之间所有字节的 XOR（2 位大写十六进制）
-机械臂命令已迁 $ARM 协议（$ARM,POS/$ARM,READ/$ARM,J/$ARM,HOME/$ARM,STOP/$ARM,RESUME）。
+机械臂命令已迁 $ARM 协议（$ARM,POS/$ARM,READ/$ARM,J/$ARM,JD/$ARM,HOME/$ARM,STOP/$ARM,RESUME）。
+其中 $ARM,JD 只给滑杆拖动用（不验证、同轴覆盖目标），松手仍发实名 $ARM,J 要真实结果。
 
 依赖：
   pip install flask pyserial
 
 用法：
-  python web_control.py COM7 --baud 115200          # 经 PC 串口控制
+  python web_control.py COM7 --baud 115200          # Windows 经 PC 串口控制
+  python web_control.py /dev/ttyUSB0                 # Linux（鲲鹏板）经串口控制
   python web_control.py COM7 --camera 0             # PC 阶段：顺便开本地摄像头出 MJPEG 画面
   python web_control.py --video-url http://127.0.0.1:8080/video
                                                     # 鲲鹏阶段：画面来自 detector_service.py
@@ -34,7 +36,7 @@ ESP32-S3 替代（语音+联网），此处 wifi / tcp-server 模式仅作旧项
 2026-11-12 起：串口号可整段省略 —— 自动探测 /dev/serial/by-id/usb-1a86_*（CH341 稳定别名），
 所以 CH341 被 USB 复位、编号在 ttyUSB0/ttyUSB1 之间来回翻都不影响，启动时也会自动连接。
 位置范围已对齐固件 servo_bus.h 的总线舵机软限位（J1~J5 暂用驱动安全限位 10~990 占位，
-J6 为 2026-11-26 实测 300~674：全张=300、全闭=674、零位=完全闭合）。
+J6 为 2026-12-01 换齿位后实测 300~681：全张=300、全闭=681、零位=完全闭合）。
 """
 
 import argparse
@@ -42,6 +44,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import sys
 import threading
@@ -72,20 +75,43 @@ CHANNEL_COUNT = 6
 JOINT_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6"]
 
 # 页面滑杆位置范围：(MIN, MAX, 初始位=零位)。单位：总线舵机位置 0~1000（0~240°，1 单位=0.24°）。
-# 零位与 servo_bus.h 的 SB_HOME_POS_LIST 逐路一致；J6 软限位 300~674 为 2026-11-26 实测。
-# J1~J5 暂用驱动安全限位 10~990 占位（servo_bus.h SB_POS_SAFE_MIN/MAX），装车实测后收紧。
+# 🔴 零位必须与 servo_bus.h 的 SB_HOME_POS_LIST 逐路一致，这里不做二次换算。
+#    2026-12-01 第二次换齿位后重标，零位取自 $ARM,READ 回包
+#    OK,POS,475,514,289,677,465,681（整臂摆到完全直立后读回）。
+#    ⚠️ 历史上的舵机内部角度偏差方案（CMD 17 / $ARM,SOFF）已于 2026-12-01 证伪并废弃：
+#    写 J3 +125 / J4 -125 后两次断电重启都被清零，该命令只写 RAM、不落 EEPROM。
+#    现所有轴偏差保持 0（J5 历史 -10 除外），零位一律靠物理换齿位得到。
+#    ⚠️ J6 全闭 681（实测），软限位与之同值，否则零位会被钳掉。
+#    ⚠️ 第二次换齿位把余量挪到了伸展侧：J3 前伸 701 单位≈168°，J4 前倾 667 单位≈160°。
+#    J1/J2/J5 仍用驱动安全限位 10~990 占位（servo_bus.h SB_POS_SAFE_MIN/MAX），装车实测后收紧。
 POS_RANGES = [
-    (10, 990, 460),   # J1 底座回转（软限位待实测）
-    (10, 990, 514),   # J2 大臂（软限位待实测）
-    (10, 990, 516),   # J3 小臂（软限位待实测）
-    (10, 990, 502),   # J4 腕俯仰（软限位待实测）
-    (10, 990, 494),   # J5 腕回转（软限位待实测）
-    (300, 674, 674),  # J6 夹爪（实测：全张=300，全闭=674；零位=完全闭合）
+    (10, 990, 475),   # J1 底座回转（零位 475 = 正前方，2026-11-30 二次修正；软限位待实测）
+    (10, 990, 514),   # J2 大臂（零位 514 = 竖直；软限位待实测）
+    (10, 990, 289),   # J3 小臂（零位 289 = 与大臂成直线；前伸余量 701 单位≈168°）
+    (10, 990, 677),   # J4 腕俯仰（零位 677 = 与小臂成直线；前倾余量 667 单位≈160°）
+                      #   ⚠️ 这里必须留到 10：IK 的抓取位算出来 J4≈260（前倾约 100°），下限收到 425 会把
+                      #   抓取姿态直接钳掉。手柄 gp_teleop 的 J4 lo=425 只是遥控时的防撞保守值，不用于 IK 下发。
+    (10, 990, 465),   # J5 腕回转（零位 465 = 夹爪朝前）
+    (300, 681, 681),  # J6 夹爪（实测：全张=300，全闭=681；零位=完全闭合）
 ]
+
+# 夹爪两个端点（位置单位）。判定"夹住了没有"就靠它：合爪后 J6 若回到 681，
+# 说明两片爪子直接对上了、里面没东西。（681 为全闭实测读数）
+CLAW_OPEN = 300
+CLAW_CLOSED = 681
 
 JOINT_LIMITS = {
     JOINT_NAMES[i]: POS_RANGES[i] for i in range(CHANNEL_COUNT)
 }
+
+# 🔴 目标位置缓存（2026-11-28）：只用于「回读失败时的兜底显示」。
+#    背景：舵机总线只要回读不通（$ARM,READ 回 ERR,6），/api/state 就永远拿不到真实位置，
+#    滑杆会一直停在 HTML 默认值，看起来像「界面坏了」。但此时写命令其实是通的、臂真的在动。
+#    ⇒ 记下每条 J/JD/POS/HOME 下发过的目标，回读失败时**标注着**「目标值（未回读）」回填，
+#    既不假装成真实位置，也不让界面彻底失联。
+#    初值取零位只是为了「第一帧就有数可显示」，不代表真实位置。
+_LAST_TARGET = [r[2] for r in POS_RANGES]
+_TARGET_TAG = ""           # 最近一次更新目标的时间戳文本，方便排查
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +207,13 @@ def solve_to_positions(x, y):
 #    比明确报错更危险；而硬 import 会让缺 numpy 的板子连 5000 都起不来。
 # ---------------------------------------------------------------------------
 _EYE = None                # EyeInHandLocalizer 实例；None = 未启用
+# J3 参考值（仅用于提示，不阻断下发）：历史上 826 以上出现过落不到位的情况，
+# 但同一固件 838→841、840→正常，说明那不是硬限位。真正该拦的是"目标低于桌面"，
+# 见 TIP_MIN_Z。这条留作信息阈值，别再把合法位姿挡掉。
+J3_MECH_MAX = 820
+# 抓取点允许的最低高度（cm，基座系，桌面 z≈0）。夹爪指厚约 6~8mm，留这点余量，
+# 低于它就是拿夹爪往桌面上砸。
+TIP_MIN_Z = 0.8
 _EYE_ERROR = ""            # 未启用原因，给页面看
 _EYE_INFO = {              # 给页面显示的元数据（是否占位、文件路径等）
     "enabled": False,
@@ -269,10 +302,275 @@ def make_frame(payload: str) -> bytes:
     return ("$%s*%02X\r\n" % (payload, ck)).encode("ascii")
 
 
+# 拖动类命令（$ARM,JD 拖动中 / $ARM,J 收尾）走 fire 只写不读，其回帧会迟到，
+# 可能排在下一条命令的应答前面。send() 若不剔除，会把「J1 动成功」当成「POS 下发成功」。
+#   注意 "OK,ARM,J," 与 "OK,ARM,JD," 互不为前缀（第 10 个字符是 ',' 还是 'D'），
+#   两者处理不同（见 _reply_matches）：JD 的回帧只由「同一轴号的 JD 命令」认，
+#   J 的回帧只由「同一轴号的实名 J 命令」认。
+_MOVE_CMDS = ("ARM,POS", "ARM,J", "ARM,HOME")   # 走「回读验证、需长超时」的运动命令（ARM,JD 被 "ARM,J" 前缀覆盖）
+# 运动命令的应答上限（具体取值见 _cmd_timeout）。固件要先「等舵机走完」再回读验证才回帧：
+#   等待 = ms+150ms（封顶 3s），验证六轴每轴最坏 30ms ⇒ 最坏约 3.9s（HOME/POS 默认参数约 2.1s）。
+#   4s 会正好贴在上限上，随便一个慢轴就误报「应答超时」，所以给 6s。
+# $ARM,J,5 的背隙两段式还要再等 ms，所以它按 ms 单独放长。
+_MOVE_TIMEOUT_S = 6.0
+# $ARM,J,5 的上位机等待必须 ≥ 固件自己的等待，否则「臂还在走、固件还没回」时上位机先弃权，
+# 报出一个假的「应答超时」。固件那次等待是 ms 按**最坏 40% 过温降速档**折算（2.5×ms）+ 固定余量，
+# 所以这里同样取 2.5 倍，再补 2.5s（覆盖固件自身的超时上限 2.5×ms+2.5s）。
+_J5_SCALE_WORST = 2.5
+_J5_BL_MARGIN_S = 2.5
+
+
+def _cmd_timeout(payload: str) -> float:
+    """一条命令该等多久，三个 Host 类共用这一份口径（以前三处各写一遍，改一处会漏两处）。
+
+    · 查询/其它命令：600ms（正常应答 10~50ms，60 倍余量足够）
+    · 运动命令：4s（要等固件回读验证；POS/HOME 约 350~450ms）
+    · $ARM,J,5：固件在 SB_MovePos 里**先走越过段、再 HAL_Delay(ms+150)、再反向逼近**，
+      回帧时刻 ≈ ms + 150ms（常温档）。ms 一过 ~3.8s，4s 就不够；撞上过温降档还要 ×2.5。
+      这里按「固件最坏耗时」给，宁可等久一点，也不许把「正在走」误报成「超时」。
+    """
+    u = (payload or "").upper()
+    if not u.startswith(_MOVE_CMDS):
+        return 0.6
+    parts = u.split(",")
+    t = _MOVE_TIMEOUT_S
+    if len(parts) >= 3 and parts[0] == "ARM" and parts[1] == "J" and parts[2] == "5":
+        try:
+            ms = int(parts[4]) if len(parts) >= 5 else 500
+        except ValueError:
+            ms = 500
+        t = max(t, ms / 1000.0 * _J5_SCALE_WORST + _J5_BL_MARGIN_S)
+    return t
+
+
+_REAL_J_PAYLOAD_RE  = re.compile(r"^ARM,J,(\d+)(?:,|$)")         # 实名 J 命令：ARM,J,<轴>,<位>[,<ms>]
+_REAL_JD_PAYLOAD_RE = re.compile(r"^ARM,JD,(\d+)(?:,|$)")        # 拖动命令：ARM,JD,<轴>,<位>[,<ms>]
+
+# 每条命令唯一可能收到的 $OK,... 应答前缀（对固件 proto_send_frame / ARM_Exec 的实测回帧逐条抄下）。
+# 前缀按**字段边界**比（见 _starts_field），所以 "OK,ARM,HOME" 不会被 "OK,ARM,HOMEBAKE" 蒙混。
+_OK_BY_PAYLOAD = {
+    "PING":          ("OK,PONG",),          # $PING          → $OK,PONG
+    "ARM,READ":      ("OK,POS",),           # $ARM,READ      → $OK,POS,p1..p6
+    "ARM,TEMP":      ("OK,TEMP",),          # $ARM,TEMP      → $OK,TEMP,t1..t6
+    "ARM,VIN":       ("OK,VIN",),           # $ARM,VIN       → $OK,VIN,v1..v6
+    "ARM,POS":       ("OK,ARM,POS",),       # $ARM,POS,...   → $OK,ARM,POS,<ms>
+    "ARM,HOME":      ("OK,ARM,HOME",),      # $ARM,HOME      → $OK,ARM,HOME,<ms>
+    "ARM,STOP":      ("OK,ARM,STOP",),      # $ARM,STOP      → $OK,ARM,STOP
+    "ARM,RESUME":    ("OK,ARM,RESUME",),    # $ARM,RESUME    → $OK,ARM,RESUME
+    "ARM,CLRFAULT":  ("OK,ARM,CLR",),        # $ARM,CLRFAULT  → $OK,ARM,CLR
+    # 底盘/协议类里带「专属数据前缀」的几条
+    "CAR,ODOM":      ("OK,ODOM",),          # $CAR,ODOM      → $OK,ODOM,x,y,yaw,online
+    "CAR,WHEEL":     ("OK,WHEEL",),         # $CAR,WHEEL     → $OK,WHEEL,12 个整数
+    "CAR,ENC":       ("OK,ENC",),           # $CAR,ENC       → $OK,ENC,4 个计数
+    "PROTO,VER":     ("OK,PROTO,VER",),     # $PROTO,VER     → $OK,PROTO,VER,2
+    "PROTO,NC":      ("OK,PROTO,NC",),      # $PROTO,NC,x    → $OK,PROTO,NC,x
+    # 只回**裸 OK** 的那些：值写 "OK" 表示「整行必须正好等于 OK」（见 _reply_matches 的判法）。
+    # 为什么必须收紧：这些命令的 OK 不带任何子命令名，一条别人的 `OK,POS,…` 若被宽松放行，
+    # 就会变成「底盘停了」的假成功 —— 和 $ERR,4 被误认是同一类错。
+    "LOG":           ("OK",),
+    "STOP":          ("OK",),
+    "CAR,VEL":       ("OK",),
+    "CAR,STOP":      ("OK",),
+    "CAR,RESET":     ("OK",),
+    "CAR,RAW":       ("OK",),
+    "CAR,GAIN":      ("OK",),
+    "CAR,CLRFAULT":  ("OK",),
+}
+# 注意 "OK,ARM,J,…" 与 "OK,ARM,JD,…" 互不为前缀（第 10 个字符是 ',' 还是 'D'），
+# 两者都要**连轴号一起比**：固件照命令里的轴号回显，"ARM,J,5" 不可能回出 "OK,ARM,J,4"。
+
+
+def _starts_field(line: str, prefix: str) -> bool:
+    """line 是否以 prefix 开头且 prefix 之后是字段边界（结束或逗号）。"""
+    return line == prefix or line.startswith(prefix + ",")
+
+
 # ---------------------------------------------------------------------------
-# 串口封装（后台读取线程，$ARM,J 只写不等，避免拖动时被应答阻塞卡顿）
+# 协议 v2：回帧归属
 # ---------------------------------------------------------------------------
-# 单行字节上限。正常协议帧最长约 40 字节（"OK,POS,460,514,..."），512 宽松到
+# 一条链路上可能同时有多个控制源（网页 / 语音网关 / 串口助手 / ESP32）。v1 的
+# $ERR,<code> 不带任何命令信息，于是「别人命令的失败」会被「我正在等应答的那条
+# 命令」认领 —— 臂在正常运动，界面却显示「被中断」。v2 把它改成
+# $ERR,<code>,<请求原文>，本模块按「回显 == 我发的」归属，别人发的自然不认。
+#
+# _proto_v2 是进程级的版本闩锁：
+#   None = 还没见过带回显的 $ERR（对端可能是 v1 固件）
+#   True = 已确认 v2，此后严格模式（裸 $ERR 一律不认，并按提示打一条日志）
+# 🔴 为什么留 None 这一档：v1 固件回裸 $ERR，严格模式会把所有真实错误都变成
+#    「应答超时」，排障方向直接被带偏（比误报更难查）。一旦见到 v2 就再也回不去，
+#    所以升级过程中「先刷固件、后传脚本」或反过来都不会误伤。
+_proto_v2 = None
+_proto_notes = set()
+
+
+def _note_once(key: str, msg: str) -> None:
+    """同一类兼容性提示只打一次，避免 1 秒一条刷屏（服务端日志，不是页面）。"""
+    if key in _proto_notes:
+        return
+    _proto_notes.add(key)
+    print("[proto] " + msg)
+
+
+def _norm_cmd(text: str) -> str:
+    """命令文本归一：去掉所有空白、统一大写再比。
+
+    $ERR 的回显是固件收到的原文；手工敲命令常带空格（`ARM, J, 1, 500`），
+    逐字节比会假失败，所以两边都归一化后再逐字比较。
+    """
+    return re.sub(r"\s+", "", (text or "").upper())
+
+
+def _is_reply_shape(line: str) -> bool:
+    """这一行是不是「应答」的形态（v2 规则：链路上只允许 OK / ERR / EVT 三类行）。
+
+    🔴 为什么必须有这道闸：_reply_matches 对「未登记命令」是宽松放行的，
+    一条 `EVT,BUS,ST=…`（温度上报）、printf 的裸文本、或 boot banner 里被 `$` 重同步
+    切出来的碎片，就会顶替成某条命令的应答。这与 `$ERR,4` 被误认是同一类错误 ——
+    都属于「这一帧根本不是我等的答案」。
+    """
+    return line == "OK" or line.startswith("OK,") or line.startswith("ERR,")
+
+
+def _reply_matches(line: str, payload: str) -> bool:
+    """这一帧能不能算作 payload 的应答？
+
+    🔴 规则：**回帧必须与发出它的命令对得上**，对不上的一律丢弃、继续等自己的。
+      认错了就是假成功 —— 而假成功比超时危险得多（上层会继续抓取、继续下一步）。
+
+    · 先判形态：只有 `OK…` / `ERR…` 是应答；`EVT,…`、裸文本一律不认（见 _is_reply_shape）。
+    · `ERR,<code>,<请求原文>`（v2）：回显归一后必须**逐字等于**我发的 payload。
+      这是「多控制源串扰」的根治手段：语音网关/串口助手/ESP32 那条 ERR,4 的回显
+      是它们自己的命令，我这边自然认不上，不会把「臂正在运动」显示成「被中断」。
+    · `ERR,<code>`（v1 旧固件）：只在还没见过 v2 时接受（否则所有错误变超时），
+      见过 v2 之后一律不认并提示一次 —— 那说明是别的设备/旧进程发的。
+    · `ARM,J,<轴>` / `ARM,JD,<轴>`：轴号必须一致（`OK,ARM,J,4,…` 不能当成 `ARM,J,5` 的答案）。
+      拖动的回帧是 `OK,ARM,JD,<轴>,…`，第 9 个字符是 'D' —— 结构上就不可能被实名 `OK,ARM,J,<轴>`
+      认领，哪怕它正好排在松手那条 $ARM,J 的回帧之前。轴号校验防的是「另一条轴的 J 回帧」。
+    · 其余命令按 _OK_BY_PAYLOAD 查表（前缀 + 字段边界；值写 "OK" 表示只可能回裸 OK）。
+      表里没有的命令（舵机直控、临时调试命令等）在「形态合法」的前提下放行，不给未知命令添堵。
+      注意这条宽松规则能成立，靠的就是 v2 的形态闸：固件里所有应答都以 OK/ERR 开头。
+      也正因此，固件里**不能再有** `WHEEL,…` / `ENC,…` / `ODOM,…` 这类裸首 token 的应答
+      （v2 已统一成 `OK,WHEEL,…` / `OK,ENC,…` / `OK,ODOM,…`）—— 否则会被这道理闸整条丢掉。
+    """
+    global _proto_v2
+
+    if not line:
+        return False
+    if not _is_reply_shape(line):
+        return False
+
+    if line.startswith("ERR,"):
+        parts = line.split(",", 2)
+        if len(parts) == 3 and parts[2] != "":
+            _proto_v2 = True          # 见过带回显的 ERR：之后一直是严格模式
+            return _norm_cmd(parts[2]) == _norm_cmd(payload)
+        if _proto_v2 is True:
+            # 严格模式下出现裸 ERR：不是本机 v2 固件回的（旧固件/别的控制源），不能认。
+            _note_once("bare-err",
+                       "收到不带命令回显的 $ERR（旧固件或其它控制源），已按 v2 规则忽略")
+            return False
+        _note_once("legacy",
+                   "对端仍是 v1 回帧（$ERR 不带命令回显）：错误无法归属，"
+                   "烧录 v2 固件并重启本服务后即根治")
+        return True
+
+    p = (payload or "").upper()
+    mp = _REAL_JD_PAYLOAD_RE.match(p)
+    if mp:
+        return _starts_field(line, "OK,ARM,JD," + mp.group(1))
+    mp = _REAL_J_PAYLOAD_RE.match(p)
+    if mp:
+        return _starts_field(line, "OK,ARM,J," + mp.group(1))
+    for key, prefix in _OK_BY_PAYLOAD.items():
+        if p == key or p.startswith(key + ","):
+            for pre in prefix:
+                # 值写 "OK" = 这条命令只可能出现**裸 OK**（不带数据段）：整行必须正好是 OK。
+                # 不能写成 _starts_field(line,"OK") —— 那会把 "OK,POS,…" 也放进来。
+                if pre == "OK":
+                    if line == "OK":
+                        return True
+                elif _starts_field(line, pre):
+                    return True
+            return False
+    return True
+
+
+# $ERR,<code> → 「下一步查哪里」。存在的理由：以前所有失败都写「查供电」，可 4/5/7 都不是供电问题，
+# 会把人往错方向带（尤其 5 = 过温保护，摸一下舵机就知道）。
+_ERR_HINT = {
+    "1": "帧/校验错：手工敲命令时字段写坏或带了空格（免校验写法不要带 *）",
+    "2": "未知命令：命令字写错（ARM 只认 POS/J/JD/HOME/STOP/RESUME/READ/TEMP/VIN/RAW/CLRFAULT，"
+         "PROTO 只认 NC/VER，另有 PING/LOG/STOP/CAR:…）",
+    "3": "参数错：轴号/位置/ms 超范围（位置 0~1000、ms 1~60000）",
+    "4": "被中断/忙：上一条运动还在跑（臂动作期间只放行 ARM,STOP / CAR / PING / STOP，"
+         "其它命令直接回 4），或刚被 $ARM,STOP 急停打断 —— 等它收尾再发，不是故障",
+    "5": "设备故障/过温锁停：摸舵机温度，降到 55℃ 以下再发 $ARM,CLRFAULT；读数落在轨道缺口也报 5",
+    # 6 有两种完全不同的现场，混在一句话里会把人往错方向带（2026-11-28 实测踩到）：
+    #   ① 读写都不通 → 电池没电 / DVG 没接 / 转接板没供电，整条总线死
+    #   ② 写通读不通（臂真的动了、只是回读校验失败）→ 基本就是 STM32 的 RX 那根线
+    #       （PB11 ← 转接板 RX，同名相接）没接实，别再让人去查电池（电池有电臂才动得起来）
+    "6": "舵机总线无应答。先看是不是偶发：单次 6 多半是撞帧（轮询与运动命令挨太近），"
+         "重发即好，连续多次才是真故障。写通读不通 → 查 STM32 PB11 ← 转接板 RX 这根收线"
+         "（同名相接：PB10→板TX、PB11→板RX，绝不能交叉）；完全不动 → 查 11.2V 电池、"
+         "转接板供电与 DVG 菊花链；再确认跳线在 A 位（UART 模式）。"
+         "定位用 $ARM,RAW,<轴>（回 n= 字节数与十六进制原文，n=0 说明线上确实没数据）",
+    "7": "舵机在线但位置没动：查堵转/夹爪卡住，或这一帧没进总线",
+}
+
+
+def _err_hint(resp: str) -> str:
+    """把 $ERR,<code> 翻成「下一步查哪里」；不是错误帧就返回「未回 OK」。"""
+    parts = (resp or "").split(",")
+    if len(parts) < 2 or parts[0] != "ERR":
+        return "未回 OK，原因不明"
+    return _ERR_HINT.get(parts[1].strip(), "未知错误码 %s" % parts[1].strip())
+
+
+_TGT_J_RE = re.compile(r"^ARM,(?:J|JD),(\d+),(\d+)")     # ARM,J/ARM,JD,<轴>,<位置>
+_TGT_POS_RE = re.compile(r"^ARM,POS,([0-9,]+)")          # ARM,POS,p1..p6
+_TGT_HOME_PREFIX = "ARM,HOME"                           # 回零位 = 各轴 POS_RANGES 的初始位
+
+
+def _note_target(payload: str) -> None:
+    """记下这条命令下发过的目标位置，供回读失败时兜底显示（见 _LAST_TARGET）。
+
+    只认「会改变目标」的三种形态：ARM,J/ARM,JD（单轴）、ARM,POS（六轴）、ARM,HOME（零位）。
+    其它命令（READ/TEMP/VIN/JD 之外）一个字节都不动这份缓存。
+    """
+    global _TARGET_TAG
+    u = _norm_cmd(payload)
+
+    m = _TGT_J_RE.match(u)
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < CHANNEL_COUNT:
+            _LAST_TARGET[idx] = int(m.group(2))
+            _TARGET_TAG = time.strftime("%H:%M:%S")
+        return
+
+    if u.startswith(_TGT_HOME_PREFIX):
+        for i, r in enumerate(POS_RANGES):
+            _LAST_TARGET[i] = r[2]
+        _TARGET_TAG = time.strftime("%H:%M:%S")
+        return
+
+    m = _TGT_POS_RE.match(u)
+    if m:
+        try:
+            vals = [int(x) for x in m.group(1).split(",")][:CHANNEL_COUNT]
+        except ValueError:
+            return
+        if len(vals) == CHANNEL_COUNT:
+            for i, v in enumerate(vals):
+                _LAST_TARGET[i] = v
+            _TARGET_TAG = time.strftime("%H:%M:%S")
+
+
+
+# ---------------------------------------------------------------------------
+# 串口封装（后台读取线程；拖动类 $ARM,JD 只写不等，避免被应答阻塞卡顿）
+# ---------------------------------------------------------------------------
+# 单行字节上限。正常协议帧最长约 40 字节（"OK,POS,475,514,..."），512 宽松到
 # 不可能误伤；设上限只为防「噪声里一直没有换行符」时 line 无界增长吃内存。
 _RX_LINE_MAX = 512
 
@@ -347,13 +645,119 @@ def detect_serial_port():
     return fallback
 
 
-class SerialHost:
+class _HostBusy(RuntimeError):
+    """上一条命令还在等回帧（轮询类调用用 cmd(wait=…) 拿不到锁时抛它）。"""
+
+
+class _CmdLockMixin:
+    """三条链路（串口 / WiFi 客户端 / TCP server）共用的「同一时刻只让一条命令等应答」锁。
+
+    🔴 为什么必须有：rxq 是所有请求共享的 FIFO，谁先醒谁 pop。前端每 1s 轮询 /api/state，
+       若此刻正好有一条 $ARM,POS 在等回读验证（≈350ms），轮询线程会把 POS 那帧 pop 走
+       （即便按 _reply_matches 认不上而丢弃，POS 也永远等不到自己的答案了）→ 假超时。
+       概率 ≈ 命令时长 / 轮询周期，POS 约 1/3，属于「用一会儿就会遇到」。
+       加锁后轮询要么排在后面读、要么（wait 到点）直接跳过，绝不抢走别人的回帧。
+    """
+
+    def _init_cmd_lock(self):
+        self.cmd_lock = threading.Lock()
+        self._proto_probed = False
+        # 每条新链路都重新判一次对端固件版本（见 _proto_v2 的说明）：
+        # 换板子/重烧旧固件后，如果还沿用上一条链路的「v2 已确认」，裸 $ERR 会被永久忽略，
+        # 真实错误全变成「应答超时」—— 排障方向直接被带偏。重置只影响第一次回帧，代价为零。
+        global _proto_v2
+        _proto_v2 = None
+
+    def cmd(self, payload, wait=None, timeout=None):
+        """发命令并等应答。
+
+        wait=None：一直排队 —— 人手点的命令必须真的发出去，不能因为轮询在跑就丢掉。
+        wait=秒数：排队超过这个时间就抛 _HostBusy —— 轮询用：宁可这拍不读，
+                   也不去抢一条正在验证的运动命令的回帧。
+        timeout：本命令的应答上限，默认按 _cmd_timeout(payload) 算；
+                 轮询会传更短的 0.3s（见 api_state），免得占着门让别人等。
+        """
+        if wait is None:
+            self.cmd_lock.acquire()
+        elif not self.cmd_lock.acquire(timeout=wait):
+            raise _HostBusy("上一条命令还在等回帧（机械臂在动），本次不读位置")
+        try:
+            return self.send(payload, timeout=_cmd_timeout(payload) if timeout is None else timeout)
+        finally:
+            self.cmd_lock.release()
+
+    def cmd_busy(self):
+        """现在是否有别的命令正占着「等回帧」的门（运动命令在跑 / 轮询在读）。
+
+        拖动帧用它来**主动不发**：臂动作期间固件对普通命令一律回 $ERR,4（不排队、不执行），
+        发出去也是白占一个发送槽和一次回帧窗口，日志还会一秒十几条「忙」。
+        🔴 注意：回帧归属已经由协议 v2 的 `$ERR,<code>,<回显>` 根治，
+           跳过这一帧**不是为了防误认**，纯粹是不发无效帧。60ms 一帧、松手还会补
+           最终值，跳一帧对跟手几乎无感。
+        """
+        return self.cmd_lock.locked()
+
+    def cmd_urgent(self, payload):
+        """急停专用：**不排 cmd_lock**，只把字节写出去，不等回帧。
+
+        🔴 为什么必须绕开 cmd_lock：它是「同一时刻只让一条命令等应答」的锁，
+           一条 $ARM,J,5,60000 正在等回帧时，STOP 会排在它后面几十秒 ——
+           急停被自己的锁挡住，等于没有急停。
+        🔴 为什么敢不等回帧：固件侧 arm_wait_job 每 20ms 泵一次收帧队列，STOP 会被
+           立刻执行（最坏 ~20ms + 一帧停帧时间）。它回的 $OK,ARM,STOP 由「正在等回帧」
+           那条命令的线程收到，_reply_matches 认不上会丢弃，不会污染任何结果。
+           代价：这里只能保证「帧确实写进了串口」，不能保证「舵机已经停」——
+           所以前端文案必须写成「已发送急停」，不能写成「已停止」。
+        """
+        self.fire(payload)
+
+    def _probe_proto_version(self, timeout=0.5, fresh=False):
+        """连上就问一句 $PROTO,VER，把「对端是 v1 还是 v2」在开机时定下来。
+
+        🔴 为什么值得多发这一条：严格模式原本靠「首次见到带回显的 $ERR」触发，而错误
+           本来就是偶发的 —— 在第一条错误出现之前，别源的一条裸 $ERR 仍可能被误认。
+           探一次版本就把这个窗口清零：v2 立刻严格，v1 明确按 v1 兼容并提示升级。
+           臂正忙时它回的是 $ERR,4,PROTO,VER —— 带回显本身就证明是 v2，一样定得下来。
+        超时/链路没通不动闩锁：保持「未判定」，后续仍由首条 ERR 兜底。
+        fresh=True：这条链路是刚建立的（TCP server 重连），先清掉上一条链路的判定再探。
+        """
+        global _proto_v2
+        if fresh:
+            _proto_v2 = None
+            self._proto_probed = False
+        if getattr(self, "_proto_probed", False):
+            return
+        self._proto_probed = True
+        try:
+            # 用 cmd()（走 cmd_lock）而不是 send()：探版本绝不能和用户的第一条命令
+            # 同时读同一个 rxq —— 那会把对方刚到的回帧 pop 走（假超时）。
+            resp = self.cmd("PROTO,VER", timeout=timeout)
+        except Exception:
+            return
+        if resp.startswith("OK,PROTO,VER"):
+            _proto_v2 = True
+            print("[proto] 对端固件 = v2（$ERR 带回显，回帧按归属认领）")
+            return
+        if resp.startswith("ERR,"):
+            # 分两种：带回显的（臂正忙被拒，ERR,4,PROTO,VER）本身就证明是 v2；
+            # 裸的（ERR,2/ERR,4）说明是 v1 —— 两种都能在这一步定下来。
+            if len(resp.split(",", 2)) == 3 and resp.split(",", 2)[2] != "":
+                _proto_v2 = True
+                print("[proto] 对端固件 = v2（臂忙时被拒，但 ERR 带回显）")
+            else:
+                _proto_v2 = False
+                print("[proto] 对端固件 = v1（$ERR 不带回显）：多控制源时错误无法归属，"
+                      "烧 v2 固件即根治")
+
+
+class SerialHost(_CmdLockMixin):
     def __init__(self, port, baud=115200):
         self.port = port
         try:
             self.ser = serial.Serial(port, baud, timeout=0.2)
         except Exception as e:
             raise RuntimeError("无法打开串口 %s：%s" % (port, e))
+        self._init_cmd_lock()      # 命令互斥锁：必须先于任何 cmd()/轮询
         self.wlock = threading.Lock()
         self.rlock = threading.Lock()
         self.rxq = []            # 后台线程解析出的完整应答行（FIFO）
@@ -376,6 +780,7 @@ class SerialHost:
             self.send("LOG,0")   # 关闭周期遥测，保持 request-response 干净
         except Exception:
             pass
+        self._probe_proto_version()   # 开机即定版本：v2 严格 / v1 兼容（见方法内说明）
 
     def _read_dev_id(self):
         """取设备节点的身份 (st_dev, st_ino, st_ctime)。
@@ -482,10 +887,10 @@ class SerialHost:
         self.ser.write(make_frame(payload))
 
     def send(self, payload, timeout=0.6):
-        """写帧并等待一条新应答（$ARM,J 等无应答命令由调用侧走 fire 短路）。"""
+        """写帧并等待一条新应答（拖动类 $ARM,JD 走 fire 不读应答，其回帧会迟到）。"""
         with self.wlock:
             with self.rlock:
-                self.rxq.clear()          # 丢弃历史残留（含 $ARM,J 应答），保证读到的就是本次应答
+                self.rxq.clear()          # 丢弃「已到达」的历史残留
             self._write(payload)
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -495,30 +900,41 @@ class SerialHost:
                 raise RuntimeError("%s；请重新 POST /api/open 连串口" % self._dead_reason)
             with self.rlock:
                 if self.rxq:
-                    return self.rxq.pop(0)
+                    line = self.rxq.pop(0)
+                    # 拖动是 fire-and-forget，它的 $OK,ARM,JD,… 可能正好排在本次应答之前；
+                    # 不认领规则（命令原文/轴号/专属数据前缀）会把对不上的那帧丢掉，
+                    # 不会把「别人那条 OK」当成自己的结果 —— 假成功比超时危险得多。
+                    # 详见 _reply_matches。
+                    if not _reply_matches(line, payload):
+                        continue
+                    return line
             time.sleep(0.005)
         # 超时不再返回空串：空串会被上层当成"STM32 没说话"而继续走成功分支，
         # 这正是 2026-11-11「ok:true + resp:''」假成功的来源。分不清就干脆报错。
-        raise RuntimeError("应答超时：%d ms 内未收到任何字节（串口可能已掉线，或 STM32 未运行；"
-                           "先 POST /api/open 重连，仍空则查 12V/5V 供电与 CH341 杜邦线）"
+        # 🔴 固件已改成「深度 4 队列 + 臂阻塞期间每 20ms 泵一次」：运动期间发来的普通命令
+        #    会**直接回 $ERR,4（正在执行上一条）**，不再是「这一帧被丢掉、等到超时」。
+        #    所以超时基本只剩链路和帧格式两类真原因，别再往「臂在动」上引（会误导去查供电）。
+        raise RuntimeError("应答超时：%d ms 内未收到任何字节。可能是："
+                           "①串口掉线（CH341 被 USB 复位/设备节点被重建）→ POST /api/open 重连；"
+                           "②STM32 没在跑或串口方向不对 → 查 Type-C 供电、BOOT0、TX/RX 是否交叉接；"
+                           "③帧没被判帧结束（免校验帧必须带换行）或校验码算错 → 试一条 "
+                           "$PING\\r\\n 看有没有 $OK,PONG"
                            % int(timeout * 1000))
 
     def fire(self, payload):
-        """只写不等应答：供 $ARM,J 拖动用，绝不阻塞。"""
+        """只写不等应答：供 $ARM,JD 拖动用，绝不阻塞。"""
         with self.wlock:
             self._write(payload)
-
-    def cmd(self, payload):
-        return self.send(payload)
 
 
 # ---------------------------------------------------------------------------
 # WiFi TCP 封装（ESP-01S CIPSERVER，接口与 SerialHost 一致）
 # 注意：ESP 非透传模式，STM32->手机 方向应答由 ESP 自动转发到 TCP 连接
 # ---------------------------------------------------------------------------
-class TcpHost:
+class TcpHost(_CmdLockMixin):
     def __init__(self, host, port, timeout=0.2):
         self.addr = "%s:%d" % (host, port)
+        self._init_cmd_lock()      # 命令互斥锁：必须先于任何 cmd()/轮询
         try:
             self.sock = socket.create_connection((host, port), timeout=3.0)
         except Exception as e:
@@ -535,6 +951,7 @@ class TcpHost:
             self.send("LOG,0")   # 关闭周期遥测，保持 request-response 干净
         except Exception:
             pass
+        self._probe_proto_version()   # 开机即定版本：v2 严格 / v1 兼容
 
     def _rx_loop(self):
         """后台不断收字节，按 \\r\\n 组装成行放入 rxq。"""
@@ -574,7 +991,7 @@ class TcpHost:
         self.sock.sendall(make_frame(payload))
 
     def send(self, payload, timeout=0.6):
-        """写帧并等待一条新应答（$ARM,J 等无应答命令由调用侧走 fire 短路）。"""
+        """写帧并等待一条新应答（拖动类 $ARM,JD 走 fire 不读应答，其回帧会迟到）。"""
         with self.wlock:
             with self.rlock:
                 self.rxq.clear()
@@ -583,22 +1000,25 @@ class TcpHost:
         while time.time() < deadline:
             with self.rlock:
                 if self.rxq:
-                    return self.rxq.pop(0)
+                    line = self.rxq.pop(0)
+                    if not _reply_matches(line, payload):
+                        continue
+                    return line
             time.sleep(0.005)
         # 与 SerialHost.send 同一约定：超时抛异常，绝不返回空串（空串 = 假成功）。
-        raise RuntimeError("应答超时：%d ms 内未收到任何字节（设备可能已断开；"
-                           "WiFi/ESP 模式请检查 ESP 链路）" % int(timeout * 1000))
+        # 固件运动期间会直接回 ERR,4（不再丢帧），所以超时基本只剩链路问题。
+        raise RuntimeError("应答超时：%d ms 内未收到任何字节。可能是："
+                           "①WiFi/ESP 链路断开；②STM32 没在跑；"
+                           "③帧没带换行（免校验帧必须 \\r\\n 收尾）"
+                           % int(timeout * 1000))
 
     def fire(self, payload):
-        """只写不等应答：供 $ARM,J 拖动用，绝不阻塞。"""
+        """只写不等应答：拖动每 60ms 一发，等应答会卡住跟手（回帧留给 send 剔除）。"""
         with self.wlock:
             self._write(payload)
 
-    def cmd(self, payload):
-        return self.send(payload)
 
-
-class TcpServerHost:
+class TcpServerHost(_CmdLockMixin):
     """电脑做 TCP server：监听端口，接受 ESP-01S 主动连入，接口与 SerialHost/TcpHost 一致。
 
     架构：ESP(AP 热点) --CIPSTART--> 本机 TCP server --透传--> UART 双向往来。
@@ -607,6 +1027,7 @@ class TcpServerHost:
 
     def __init__(self, listen_port, timeout=1.0):
         self.addr = "0.0.0.0:%d" % listen_port
+        self._init_cmd_lock()      # 命令互斥锁：必须先于任何 cmd()/轮询
         self._port = listen_port
         self._timeout = timeout      # 存成实例属性：_accept_loop 是另一个线程，取不到构造函数的局部参数
         self.sock = None
@@ -650,6 +1071,9 @@ class TcpServerHost:
             self._reader_alive = True
             self._reader = threading.Thread(target=self._rx_loop, daemon=True)
             self._reader.start()
+            # 链路刚建立：异步探一次协议版本（不阻塞 accept 线程，也不和下一次 accept 抢锁）
+            threading.Thread(target=self._probe_proto_version,
+                             kwargs={"fresh": True}, daemon=True).start()
 
     def _rx_loop(self):
         """后台不断收字节，按 \\r\\n 组装成行放入 rxq。"""
@@ -682,6 +1106,7 @@ class TcpServerHost:
         self.sock.sendall(make_frame(payload))
 
     def send(self, payload, timeout=0.6):
+        """写帧并等待一条**认得上**的应答（口径与 SerialHost.send 完全一致）。"""
         with self.wlock:
             with self.rlock:
                 self.rxq.clear()
@@ -690,18 +1115,21 @@ class TcpServerHost:
         while time.time() < deadline:
             with self.rlock:
                 if self.rxq:
-                    return self.rxq.pop(0)
+                    line = self.rxq.pop(0)
+                    if not _reply_matches(line, payload):
+                        continue          # 迟到/别处产生的帧，不能当本命令的答案
+                    return line
             time.sleep(0.005)
         # 与 SerialHost.send 同一约定：超时抛异常，绝不返回空串（空串 = 假成功）。
-        raise RuntimeError("应答超时：%d ms 内未收到任何字节（设备可能已断开；"
-                           "WiFi/ESP 模式请检查 ESP 链路）" % int(timeout * 1000))
+        # 固件运动期间会直接回 ERR,4（不再丢帧），所以超时基本只剩链路问题。
+        raise RuntimeError("应答超时：%d ms 内未收到任何字节。可能是："
+                           "①WiFi/ESP 链路断开；②STM32 没在跑；"
+                           "③帧没带换行（免校验帧必须 \\r\\n 收尾）"
+                           % int(timeout * 1000))
 
     def fire(self, payload):
         with self.wlock:
             self._write(payload)
-
-    def cmd(self, payload):
-        return self.send(payload)
 
     def close(self):
         self._acc_alive = False
@@ -757,6 +1185,7 @@ def auto_reconnect():
 
 # 视频链路的全局配置（与串口链路完全隔离，改这些不会影响控制）
 _CAM = None               # 本地摄像头推流器（仅 --camera 时创建）
+_CAM_SRC = None           # 本地摄像头的设备号；预览关掉后靠它重新打开
 _VIDEO_URL = ""           # 页面 <img> 实际用的地址："/video" 或外部 MJPEG 地址
 _DETECTIONS_URL = ""      # 识别结果 JSON 地址；由本服务代理转发，避免浏览器跨域
 
@@ -772,21 +1201,49 @@ class CameraStream:
     的字节）；数据生产/消费解耦为「最新帧快照」模型，消费慢时自动丢旧帧，不堆积延迟。
     """
 
-    def __init__(self, source, width=640, height=480, fps=15):
+    def __init__(self, source, width=1920, height=1080, fps=15, out_width=960):
         if cv2 is None:
             raise RuntimeError("未安装 opencv-python，无法启用 --camera")
-        src = int(source) if str(source).isdigit() else source
-        self.cap = cv2.VideoCapture(src)
-        if not self.cap.isOpened():
-            raise RuntimeError("打不开摄像头 %s（检查是否被别的程序占用）" % source)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.source = int(source) if str(source).isdigit() else source
+        self.width, self.height = width, height
+        self.out_width = out_width          # 推流宽度：1080p 原始帧直接推会被 WiFi 拖垮
         self._lock = threading.Lock()
         self._jpeg = None
         self._alive = True
         self._period = 1.0 / max(1, fps)
+        self.cap = None
+        self._open()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def _open(self):
+        self.cap = cv2.VideoCapture(self.source)
+        if not self.cap.isOpened():
+            raise RuntimeError("打不开摄像头 %s（检查是否被别的程序占用）" % self.source)
+        # UVC 必须显式要 MJPG：不指定时默认协商成 YUYV，1080p 带宽不够会掉到个位数帧率，
+        # 有些机型干脆给黑帧。Gemini E 的 RGB 只支持 MJPG/YUYV，走 MJPG 才稳。
+        try:
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        except Exception:
+            pass
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        # 打开成功 ≠ 能出帧。索引指错节点（元数据节点、或多出来的 interface）时
+        # isOpened() 照样是 True，但 read() 永远 False，页面就成了「已启用却全黑」的假象。
+        # 所以这里试读一帧，拿不到就当场失败，让启动日志说人话。
+        # 🔴 必须给几次机会：UVC 刚 open 时首帧常常还没就绪，一次 read 失败就判死
+        #    会把「只是慢了一拍」误报成「设备坏了」。
+        ok = False
+        for _try in range(6):
+            ok, _frame = self.cap.read()
+            if ok:
+                break
+            time.sleep(0.15)
+        if not ok:
+            self.cap.release()
+            raise RuntimeError(
+                "摄像头 %s 打开了但取不到画面（索引可能指到错误节点，"
+                "先 `ls -l /dev/video*` 对照，彩色口两个节点通常都是 2bc5:055c）" % (self.source,))
 
     def _loop(self):
         while self._alive:
@@ -797,6 +1254,11 @@ class CameraStream:
             if not ok:
                 time.sleep(0.1)      # 摄像头暂时没帧，别空转烧 CPU
                 continue
+            # 缩放：内参标定用的是 1920×1080，预览缩到 960 宽只影响观感，
+            # 点选取点走的是 rect/naturalWidth 比例换算，不受缩放影响。
+            if self.out_width and frame.shape[1] > self.out_width:
+                hh = int(round(frame.shape[0] * self.out_width / frame.shape[1]))
+                frame = cv2.resize(frame, (self.out_width, hh), interpolation=cv2.INTER_AREA)
             # 压缩成 JPEG：MJPEG 就是「一串连续的 JPEG 图片」，不需要视频编码器
             ret, buf = cv2.imencode(".jpg", frame,
                                     [int(cv2.IMWRITE_JPEG_QUALITY), 75])
@@ -814,6 +1276,112 @@ class CameraStream:
         try:
             if self.cap:
                 self.cap.release()
+        except Exception:
+            pass
+
+
+class OrbbecStream(CameraStream):
+    """奥比中光 Gemini E 一体化取流：**一条 pipeline 同时出彩色和已对齐深度**。
+
+    为什么另起一个类而不是继续用 cv2.VideoCapture：
+      · 设备有两个 USB 接口（2bc5:055c 走 UVC 出彩色、2bc5:065c 走厂商协议出深度）。
+        两路同时开在 USB2.0 上会互相抢带宽，彩色掉帧、深度掉帧，而且两路不是同一时刻曝光，
+        "点选看到的像素"和"深度那一帧"根本不是同一画面 —— 对抓取是硬伤。
+      · 用 SDK 的 AlignFilter 做 D2C 对齐后，深度像素与彩色像素一一对应，
+        点哪个像素就能读那个像素的真实距离，不再需要"抓取平面 z=2cm"这种假设。
+      · 内参也不再靠 1920 那组除 3 推算：SDK 直接上报当前档位的内参。
+
+    对外接口与 CameraStream 保持一致（get_jpeg / stop），另加 latest() 取深度与内参。
+    """
+
+    def __init__(self, width=640, height=360, fps=30, out_width=0):
+        if cv2 is None:
+            raise RuntimeError("未安装 opencv-python，无法推流")
+        self.source = "orbbec"
+        self.width, self.height = width, height
+        self.out_width = out_width          # 640 已是原生档位，默认不缩放
+        self._lock = threading.Lock()
+        self._jpeg = None
+        self._alive = True
+        self._period = 1.0 / max(1, fps)
+        self.cap = None
+        self._dev = None
+        self._depth = None                  # 最近一帧对齐后的深度（uint16 mm）
+        self._k = None                      # 当前档位内参 dict
+        self._t = 0.0
+        self._open()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _open(self):
+        sys.path.insert(0, "/opt/pyorbbecsdk/install/lib")
+        try:
+            import pyorbbecsdk as _ob
+            # SDK 的 info/warning 会按帧率刷屏（Align 的 pFrame is nullptr 一秒几十条），
+            # 一条常驻服务一天能写出几百 MB。只留 ERROR，出问题仍然看得见。
+            for _fn in ("set_logger_level", "set_log_level", "set_logger_console_level"):
+                _f = getattr(_ob, _fn, None)
+                if _f:
+                    try:
+                        _f(_ob.OBLogLevel.ERROR)
+                        break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        try:
+            from orbbec.source import DepthCamera
+        except Exception as e:
+            raise RuntimeError("深度取流模块不可用（%s）：确认 /opt/pyorbbecsdk/install/lib 在 "
+                               "PYTHONPATH 且 /root/kunpeng_vision/orbbec 存在" % e)
+        self._dev = DepthCamera(color_w=self.width, color_h=self.height,
+                                depth_w=self.width, depth_h=self.height, fps=int(1.0 / self._period))
+        ok = False
+        for _try in range(20):
+            f = self._dev.read(drop_stale=2)
+            if f.get("ok") and f.get("color_bgr") is not None and f.get("depth_mm") is not None:
+                self._depth = f["depth_mm"]
+                self._k = f["K"]
+                ok = True
+                break
+            time.sleep(0.15)
+        if not ok:
+            raise RuntimeError("Gemini E 打开成功但取不到彩色+深度同帧（检查 USB 与 udev 规则）")
+
+    def _loop(self):
+        while self._alive:
+            try:
+                f = self._dev.read(drop_stale=1)
+            except Exception:
+                break
+            if not f.get("ok"):
+                time.sleep(0.05)
+                continue
+            frame = f["color_bgr"]
+            if frame is None:
+                continue
+            if self.out_width and frame.shape[1] > self.out_width:
+                hh = int(round(frame.shape[0] * self.out_width / frame.shape[1]))
+                frame = cv2.resize(frame, (self.out_width, hh), interpolation=cv2.INTER_AREA)
+            ret, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            with self._lock:
+                if ret:
+                    self._jpeg = buf.tobytes()
+                self._depth = f["depth_mm"]
+                self._k = f["K"]
+                self._t = time.time()
+            time.sleep(self._period * 0.5)
+
+    def latest(self):
+        """(depth_mm, K, 时间戳)。深度与彩色来自同一帧，点选时像素是对得上的。"""
+        with self._lock:
+            return self._depth, self._k, self._t
+
+    def stop(self):
+        self._alive = False
+        try:
+            if self._dev:
+                self._dev.close()
         except Exception:
             pass
 
@@ -836,7 +1404,7 @@ app = Flask(__name__)
 #          LogRecord 的 getMessage() 返回 bool，粒度是消息级、不改变 level，
 #          故启动 banner（INFO）、开发服务器 WARNING、真错误（ERROR）都保留。
 class _NoAccessLog(logging.Filter):
-    """前端 1s 轮询 /api/state + 拖动 60ms 节流发 $ARM,J，会把终端刷满
+    """前端 1s 轮询 /api/state + 拖动 60ms 节流发 $ARM,JD，会把终端刷满
     "POST /api/... 200"；这里只丢这一类访问日志，其余原样打印。"""
 
     def filter(self, record):
@@ -898,7 +1466,7 @@ PAGE = r"""
   .prow:hover{background:#1a2240;}
   .prow b{font-size:12px;font-weight:500;}
   .prow .pn{font-size:11px;color:#6f7aa0;margin-top:2px;}
-  .vwrap{position:relative;aspect-ratio:4/3;background:#070b14;border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
+  .vwrap{position:relative;aspect-ratio:16/9;background:#070b14;border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
   .vwrap img{width:100%;height:100%;object-fit:fill;display:block;}
   .vph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:13px;text-align:center;padding:20px;}
   .vph .ic{width:46px;height:34px;border:2px solid #3a456b;border-radius:6px;position:relative;}
@@ -922,6 +1490,13 @@ PAGE = r"""
   .jname{font-size:13px;font-weight:600;}
   .jlim{font-size:11px;color:var(--muted);}
   .jval{font-family:ui-monospace,Menlo,monospace;font-size:16px;color:var(--ac);}
+  /* 每轴温度/电压状态：颜色直接对固件的温度档位（60/70/80），不用人去记阈值 */
+  .jstat{font-size:11px;font-family:ui-monospace,Menlo,monospace;color:var(--muted);
+         margin-bottom:6px;font-variant-numeric:tabular-nums;}
+  .jstat.t-ok{color:#5fd08a;}
+  .jstat.t-warn{color:#e0c24a;}
+  .jstat.t-hot{color:#e08a3c;}
+  .jstat.t-lock{color:#e2574c;font-weight:700;}
   input[type=range]{width:100%;accent-color:var(--ac);height:22px;}
   .jbtns{display:flex;gap:6px;margin-top:2px;}
   .jbtns button{min-height:30px;padding:4px 8px;font-size:12px;}
@@ -936,6 +1511,10 @@ PAGE = r"""
   .logbox summary::before{content:"▸ ";color:var(--ac);}
   .logbox[open] summary::before{content:"▾ ";}
   #log{font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.6;white-space:pre-wrap;word-break:break-all;background:#080c17;border-radius:8px;padding:10px;max-height:190px;overflow:auto;margin-top:10px;color:#a9c6e8;}
+  /* 手输命令条：日志面板原来只读，标定时要反复摆姿态，必须能直接敲 $ARM,POS */
+  .cmdbar{display:flex;gap:8px;margin-top:10px;}
+  .cmdbar input{flex:1;min-width:0;background:#0e1730;color:var(--tx);border:1px solid #2a3558;border-radius:9px;padding:9px 12px;font-size:13px;font-family:ui-monospace,Menlo,monospace;}
+  .cmdbar button{flex:none;padding:9px 16px;min-height:38px;}
 </style>
 </head>
 <body>
@@ -956,13 +1535,13 @@ PAGE = r"""
 
   <div>
     <section class="panel">
-      <h2><span>眼在手相机 · GF100</span><span class="tip">MJPEG 实时流 · 检测框由识别服务叠加</span></h2>
+      <h2><span>眼在手相机 · Orbbec Gemini E</span><span class="tip">MJPEG 实时流 · 检测框由识别服务叠加</span></h2>
       <div class="vwrap" id="vwrap">
         <img id="camImg" alt="摄像头实时画面">
         <div class="vph" id="camPh">
           <div class="ic"></div>
           <div>摄像头未接入</div>
-          <div style="font-size:11px;color:#6f7aa0">PC 阶段加 --camera 0 ｜ 鲲鹏阶段加 --video-url http://板IP:8080/video</div>
+          <div style="font-size:11px;color:#6f7aa0">本地：加 --camera &lt;索引或 by-id 路径&gt; ｜ 外部流：加 --video-url</div>
         </div>
         <div class="cross" style="left:50%;top:0;bottom:0;width:1px"></div>
         <div class="cross" style="top:50%;left:0;right:0;height:1px"></div>
@@ -975,6 +1554,7 @@ PAGE = r"""
         <button class="sm" onclick="shot()">截图</button>
         <button class="sm" onclick="fullscreen()">全屏</button>
         <button class="sm" id="btnOverlay" onclick="toggleOverlay()">叠加：开</button>
+        <button class="sm" id="btnCamPrev" title="UVC 摄像头一次只能被一个进程占用；标定脚本 collect 跑之前必须先关掉预览" onclick="toggleCamPrev()">预览：开</button>
         <input type="text" id="streamUrl" placeholder="视频流地址，改完回车生效">
       </div>
       <div class="chips" id="detChips"><span class="chip">检测服务未配置</span></div>
@@ -1056,7 +1636,7 @@ PAGE = r"""
       </div>
       {% else %}
       <div class="row">
-        <input type="text" id="port" placeholder="串口号，如 COM7" value="{{port}}">
+        <input type="text" id="port" placeholder="/dev/ttyUSB0 或 COM7" value="{{port}}">
         <button class="ac" id="btnConn" onclick="toggleConn()">连接</button>
       </div>
       {% endif %}
@@ -1068,13 +1648,14 @@ PAGE = r"""
     </section>
 
     <section class="panel">
-      <h2><span>关节控制 · 6 路</span><span class="tip">实际值 1s 回填，滑杆即真实位置</span></h2>
+      <h2><span>关节控制 · 6 路</span><span class="tip" id="posTip">实际值 1s 回填，滑杆即真实位置</span></h2>
       {% for i in range(6) %}
       <div class="jcard" data-i="{{i}}">
         <div class="jtop">
           <span class="jname">{{names[i]}} <span class="jlim">{{mins[i]}} ~ {{maxs[i]}}</span></span>
           <span class="jval" id="v{{i}}">{{inits[i]}}</span>
         </div>
+        <div class="jstat" id="st{{i}}">温度 -- · -- V</div>
         <input type="range" id="s{{i}}" min="{{mins[i]}}" max="{{maxs[i]}}" value="{{inits[i]}}"
                data-init="{{inits[i]}}"
                oninput="drag({{i}}, this)"
@@ -1092,9 +1673,9 @@ PAGE = r"""
       <h2><span>夹爪 / 运动 / 示教</span></h2>
       <div class="g">
         <button onclick="apiRaw('ARM,J,6,300')">夹爪张开 300</button>
-        <button onclick="apiRaw('ARM,J,6,674')">夹爪闭合 674</button>
+        <button onclick="apiRaw('ARM,J,6,681')">夹爪闭合 681</button>
         <button class="ok" onclick="autoInit()">六轴回零位</button>
-        <button onclick="api('ARM,STOP')">停止</button>
+        <button onclick="api('ARM,STOP')" title="运动中也能停：固件在臂动作期间每 20ms 泵一次队列，收到 STOP 后 ~20ms 内下发六轴停帧（这一条不等回帧，要确认请再发一次）">停止</button>
         <button onclick="api('ARM,RESUME')">继续</button>
       </div>
     </section>
@@ -1107,13 +1688,17 @@ PAGE = r"""
   <div class="metric"><div class="lb">识别帧率</div><div class="vl" id="mFps">-- fps</div></div>
   <div class="metric"><div class="lb">当前目标</div><div class="vl" id="mTarget" style="color:var(--ok)">—</div></div>
   <div class="metric" style="padding:0;border:none;background:none">
-    <button class="estop" onclick="api('STOP'); api('ARM,STOP')">紧急停止<br>底盘+机械臂</button>
+    <button class="estop" title="底盘立即停 + 机械臂急停帧（不排命令锁、不等回帧；固件在臂动作期间每 20ms 泵一次队列）" onclick="api('STOP'); api('ARM,STOP')">紧急停止<br>底盘+机械臂</button>
   </div>
 </div>
 
 <details class="panel logbox" open>
   <summary>运行日志</summary>
   <div id="log">(空)</div>
+  <div class="cmdbar">
+    <input type="text" id="cmdIn" placeholder="手输命令（不加 $），如 ARM,POS,475,514,289,677,465,681,2000">
+    <button onclick="sendCmdIn()">发送</button>
+  </div>
 </details>
 
 </div>
@@ -1128,7 +1713,9 @@ function setConn(on,msg){
   connected=on;
   led(on);
   tag('sub',msg);
-  tag('btnConn',on?'断开':'连接');
+  // 按钮永远只做「重连/探活」，不再变成「断开」——
+  // 误触断开会把已连好的链路拆掉，之后怎么看都像故障（2026-11-28 修正）
+  tag('btnConn','重连');
   document.getElementById('btnConn').classList.toggle('ac',!on);
 }
 
@@ -1146,21 +1733,43 @@ function log(s){
   if(box.scrollHeight>box.clientHeight*2)box.textContent=box.textContent.slice(0,4000);
 }
 
-async function doCmd(payload){
-  log('>> '+payload);
-  const r=await post('/api/cmd',{payload:payload});
+async function doCmd(payload, opts){
+  // 拖动是 60ms 一发、fire 不等应答：照常打日志会把日志区刷爆（每秒十几条空 resp），
+  // 反而看不到真正重要的错误。所以拖动静默，但**失败照样报**。
+  const quiet = !!(opts && opts.drag);
+  if(!quiet) log('>> '+payload);
+  const r=await post('/api/cmd', Object.assign({payload:payload}, opts||{}));
   if(!r) return;
-  if(r.ok){ log('<< '+r.resp); return r.resp; }
+  // 急停走「不等回帧」路径：resp 是空的，真正要说的话在 r.note 里（别把空 resp 当日志内容）
+  if(r.ok){
+    // $ERR 也是 ok:true（帧确实发出去、也收到了应答），但它不是成功。日志必须标成失败，
+    // 否则「<< ERR,4,ARM,POS,…”混在一串 << OK 里，看不出这一步其实没执行。
+    // v2 的 ERR 带命令回显（ERR,4,<我发的原文>），一眼能对上是谁的命令出错。
+    if(r.resp && r.resp.indexOf('ERR,')===0){
+      if(!quiet) log('✗ $'+r.resp+(r.hint?('  → '+r.hint):''));
+      return r.resp;
+    }
+    if(!quiet) log('<< '+(r.resp||r.note||''));
+    return r.resp;
+  }
   else { log('✗ '+r.error); return null; }
 }
 function api(payload){ doCmd(payload); }
 function apiRaw(payload){ doCmd(payload); }
 
-// 拖动实时跟随：固定间隔节流，连续拖动也每 ~60ms 至少发一次最新值
+// 拖动实时跟随：固定间隔节流，连续拖动也每 ~60ms 至少发一次最新值。
 // dragAt[i] 记「这路滑杆最后一次被拖的时间」，给下面 syncPulses() 判断要不要跳过回填。
-const dragTimers={}, dragBusy={}, dragNext={}, dragAt={};
-function sendDrag(i,v){ dragNext[i]=null; doCmd('ARM,J,'+(i+1)+','+v); }
+//
+// 🔴 拖动必须走 $ARM,JD（不验证），不能走 $ARM,J（回读验证）：
+//    $ARM,J 每条要占固件协议任务 450~600ms（settle = ms+150，再逐轴回读验证），
+//    而这整段时间里固件只放行 ARM,STOP / CAR / PING，对一切 $ARM,JD 回 ERR,4 ——
+//    下一次拖动的前半秒被整段冻住，手感就是「一拖一顿」。
+//    JD 只投递目标、立即回，同轴在途时直接覆盖，所以 60ms 一帧能全部进得去。
+const dragTimers={}, dragBusy={}, dragNext={}, dragAt={}, lastSent={}, convSeq={}, convTimers={};
+function sendDrag(i,v){ lastSent[i]=v; dragNext[i]=null; doCmd('ARM,JD,'+(i+1)+','+v, {drag:true}); }
 function drag(i,el){
+  convSeq[i]=(convSeq[i]||0)+1;    // 手又动了：作废上一条收敛链
+  clearTimeout(convTimers[i]); convTimers[i]=null;
   tag('v'+i, el.value);
   dragNext[i]=el.value;            // 记住最新目标
   dragAt[i]=Date.now();           // 正在拖：1s 状态回填先别覆盖这路
@@ -1173,49 +1782,141 @@ function drag(i,el){
   }, 60);
 }
 
-// 松手收尾：清掉 60ms 定时器，同时把节流锁复位，再补发松手那一刻的最终值。
+const DRAG_HOLD_MS = 800;         // 拖动结束后这段时间内，1s 回填先绕开这路
+
+/* 松手收敛：**不再补实名 $ARM,J，改成继续用 JD 把最终值喂到位**（2026-11-28 定案）。
+ * 为什么必须去掉实名 J：
+ *   它是唯一会「阻塞协议任务」的命令（settle = ms+150，再逐轴回读验证，450~600ms），
+ *   而阻塞期间固件对一切 $ARM,JD 回 ERR,4 —— 下一次拖动的头半秒整段冻住。
+ *   实测日志：`>> ARM,J,1,444` / `<< OK` 500ms 后，紧接着的 464/484/504 全是「发一条冻半秒」。
+ * 为什么可以去掉：
+ *   ① JD 自己就能报「这轴是不是活的」——固件对已判离线的轴直接回 ERR,6，前端照样打红字；
+ *   ② 真实位置由 1s 一次的 $ARM,READ 回填，那才是「到底在哪」的唯一权威，比 J 的事后验证更直接；
+ *   ③ 收尾不需要 J 来「要答案」，只需要把最后一段位移补齐。
+ * 为什么需要补：固件对单帧位移钳在 ARM_DRAG_STEP_MAX(24) 单位（限速），手快时松手那一刻
+ *   臂还差一大段。这里按差值算帧数、每 60ms 补发同一个最终值，每帧推进 24，直到补够。
+ *   J 的验证功能若要，随时点「读位置」按钮，走的是显式 $ARM,READ。 */
+function converge(i, target){
+  const my = (convSeq[i]||0) + 1;
+  convSeq[i] = my;
+  const prev = (lastSent[i]==null) ? target : lastSent[i];
+  const gap = Math.abs(target - prev);
+  let n = Math.ceil(gap / 24) + 1;      // 每帧最多推进 24 单位
+  if (n > 16) n = 16;                   // 封顶 16 帧 ≈ 1 秒，再远就是异常跳变
+  (function tick(){
+    if (convSeq[i] !== my || n <= 0) return;
+    n--;
+    sendDrag(i, target);
+    convTimers[i] = setTimeout(tick, 60);
+  })();
+}
+
 // ⚠️ 这里以前是 bug 高发点：原来 onchange 里只写 clearTimeout(dragTimers[i])，
 //    而 dragBusy[i] 只有在定时器回调里才会被置回 false。定时器一被清掉，
 //    这把锁就永远卡在 true，之后所有拖动都被 drag() 开头的 return 吞掉，
 //    表现为「滑杆有时候拖不动」，且必须刷新页面才恢复（短拖最容易命中）。
 //    规范说法：取消定时器时必须补偿性复位它负责的状态标志，避免状态标志泄漏。
-const DRAG_HOLD_MS = 800;         // 拖动结束后这段时间内，1s 回填先绕开这路
 function endDrag(i,el){
   clearTimeout(dragTimers[i]);
   dragTimers[i]=null;
   dragBusy[i]=false;
   dragNext[i]=null;
   dragAt[i]=Date.now();
-  api('ARM,J,'+(i+1)+','+el.value);
+  converge(i, +el.value);          // 用 JD 补齐最后一段，绝不发实名 J
 }
 
 // 读实际位置回填界面（HOME/$ARM 后滑杆位置与实际一致）
 let lastPollErr='';   // 上次轮询失败的原因：只在「原因变了」时写日志，避免 1 秒一条刷屏
-async function syncPulses(){
-  if(!connected) return;
-  const r=await post('/api/state');
-  if(r&&r.ok&&Array.isArray(r.positions)&&r.positions.length===6){
-    lastPollErr='';
-    for(let i=0;i<6;i++){
-      const s=document.getElementById('s'+i);
-      if(!s) continue;
-      // 刚拖过这路就先别覆盖：$ARM,READ 回的是运动过程中的中间值，
-      // 强行写回会把滑块拉回去，看起来像「拖不动 / 弹回去」。
-      if(dragAt[i] && Date.now()-dragAt[i] < DRAG_HOLD_MS) continue;
-      s.value=String(r.positions[i]);
-      tag('v'+i, r.positions[i]);
-    }
-  } else if(r&&r.ok===false){
-    // 链路坏了必须让人看见：以前这里静默失败，界面 LED 还绿着、滑杆一动不动，
-    // 完全看不出是通信断了还是自己没点动。
-    if(r.error!==lastPollErr){ lastPollErr=r.error; log('✗ 状态轮询失败：'+r.error); }
+let pollFailN=0;      // 连续回读失败次数：偶发一次（撞运动命令/单帧丢字节）不该弹出吓人的排障提示
+
+// 滑杆右上角那行说明的文案切换：真实回读 / 目标兜底，一眼能分清，绝不混淆
+function setPosTip(estimated, tag){
+  const e=document.getElementById('posTip');
+  if(!e) return;
+  e.textContent = estimated
+    ? ('目标值（未回读）'+(tag?(' · '+tag):''))
+    : '实际值 1s 回填，滑杆即真实位置';
+  e.style.color = estimated ? '#f0a020' : '';
+}
+
+// 把 6 路位置写进滑杆（回读成功与目标兜底共用，避免两份逻辑跑偏）
+function fillPulses(positions){
+  for(let i=0;i<6;i++){
+    const s=document.getElementById('s'+i);
+    if(!s) continue;
+    // 刚拖过这路就先别覆盖：$ARM,READ 回的是运动过程中的中间值，
+    // 强行写回会把滑块拉回去，看起来像「拖不动 / 弹回去」。
+    if(dragAt[i] && Date.now()-dragAt[i] < DRAG_HOLD_MS) continue;
+    s.value=String(positions[i]);
+    tag('v'+i, positions[i]);
   }
 }
-// 每 1s 轮询实际位置，保证界面始终跟真机一致
-setInterval(()=>{ if(connected) syncPulses(); }, 1000);
 
+async function syncPulses(){
+  // 🔴 不再用 `if(!connected) return` 把轮询掐掉（2026-11-28 修正）：
+  //    后端启动即连串口，前端却要等用户点按钮才置 connected —— 结果页面明明能控制、
+  //    状态灯却一直红着、滑杆永远停在 HTML 默认值（J1 显示 10 就是这么来的）。
+  //    改成「永远轮询，由结果反过来纠正状态灯」，界面就始终等于真机。
+  const r=await post('/api/state');
+  if(r&&r.ok&&Array.isArray(r.positions)&&r.positions.length===6){
+    lastPollErr=''; pollFailN=0;
+    // 链路活着 → 状态灯跟着亮（哪怕用户从没点过「连接」）
+    if(!connected) setConn(true,'已连接：'+(CFG.port||'串口'));
+    setPosTip(false);
+    fillPulses(r.positions);
+  } else if(r&&r.estimated&&Array.isArray(r.positions)&&r.positions.length===6){
+    // 回读失败、但后端给了目标缓存（典型 ERR,6 舵机总线读不通、写却通）：
+    // 滑杆照样回填，只是把说明改成「目标值（未回读）」—— 界面不失联，也不冒充实测。
+    if(!connected) setConn(true,'已连接：'+(CFG.port||'串口'));
+    setPosTip(true, r.target_tag||'');
+    fillPulses(r.positions);
+    const msg=String(r.error||'');
+    // 🔴 偶发一次不算故障：轮询和运动命令撞车、单帧丢个字节都会偶尔触发一次。
+    //    连续 3 次（约 3 秒）才当作真的回读故障写日志，免得 1 秒一条吓人提示。
+    pollFailN++;
+    if(pollFailN>=3 && msg!==lastPollErr){ lastPollErr=msg; log('⚠ 位置回读失败（滑杆先显示目标值）。'
+      +'注意：固件对「已判离线」的轴会直接拒掉拖动帧（$ARM,JD 回 ERR,6），'
+      +'所以回读没恢复前，拖滑杆不会跟手、只在松手后动 —— 先查 STM32 PB11 ← 转接板 RX 这根收线。'); }
+  } else if(r&&r.ok===false){
+    // busy=true：后端在给一条正在等回帧的运动命令让路（正常现象，不是链路故障）——不写日志
+    if(r.busy) return;
+    // 🔴 必须区分两种失败，否则「舵机总线坏了」会被误显示成「串口断开」：
+    //    ① error 来自 $ARM,READ 的 $ERR（说明帧发出去、STM32 也回话了）→ 链路是通的，
+    //       状态灯保持亮，只把错误打进日志；
+    //    ② error 是「未连接 / 串口已断开 / 节点已重建」→ 这才是真断链，状态灯转红。
+    const msg=String(r.error||'');
+    const linkDead = (!r.ok && (msg.indexOf('未连接')>=0 || msg.indexOf('串口已断开')>=0
+                                || msg.indexOf('设备节点已重建')>=0 || msg.indexOf('无法打开串口')>=0));
+    if(linkDead){
+      if(msg!==lastPollErr){ lastPollErr=msg; log('✗ 串口链路中断：'+msg); }
+      setConn(false,'未连接：'+msg);
+      return;
+    }
+    if(msg!==lastPollErr){ lastPollErr=msg; log('✗ 状态轮询失败：'+msg); }
+  }
+}
+// 每 1s 轮询实际位置，保证界面始终跟真机一致（不受「有没有点过连接」影响）
+setInterval(syncPulses, 1000);
+
+// 🔴 开页即向后台要一次真实链路状态（2026-11-28）：服务启动时就已经连好串口，
+//    页面不该还挂着「未连接」等用户去点一个其实毫无作用的按钮。
+//    只在这里定义，实际调用放在 CFG 初始化之后（否则会撞 let 的暂时性死区）。
+async function initLink(){
+  const cfg=await (async()=>{try{const r=await fetch('/api/config');return await r.json();}catch(e){return null;}})();
+  if(!cfg) return;
+  CFG=Object.assign(CFG,cfg);
+  const pe=document.getElementById('port');
+  if(pe && cfg.port && !pe.value) pe.value=cfg.port;
+  if(cfg.connected){ setConn(true,'已连接：'+(cfg.port||'串口')); }
+  else { setConn(false,'未连接'+(cfg.link_error?('：'+cfg.link_error):'')); }
+  syncPulses();
+}
+
+// 2026-11-28 修正：这个按钮的语义改成「重连/探活」，不再承担「断开」。
+//   原因：① 服务启动即连串口，页面显示未连接本来就是假象；② 以前 connected=true 时点它会
+//   真的 /api/close 把链路关掉，误触一次就「连不上了」。要断开属于运维动作，用 /api/close，
+//   不给日常控制界面留这个坑。
 async function toggleConn(){
-  if(connected){ const r=await post('/api/close'); if(r&&r.ok) setConn(false,'未连接'); return; }
   if('{{mode}}'==='wifi'||'{{mode}}'==='wifi_server'){
     const r=await post('/api/open',{});
     if(r&&r.ok){ setConn(true,('{{mode}}'==='wifi_server'?'TCP server 已就绪：':'WiFi 已连接：')+r.port); doCmd('PING'); }
@@ -1224,8 +1925,12 @@ async function toggleConn(){
   }
   const port=document.getElementById('port').value.trim();
   const r=await post('/api/open',{port:port});
-  if(r&&r.ok){ setConn(true,'已连接：'+port); if(r.home)tag('sub','已连接：'+port); doCmd('PING'); }
-  else log('✗ 连接失败：'+(r?r.error:'未知'));
+  if(r&&r.ok){
+    setConn(true,'已连接：'+(r.port||port));
+    if(r.note) log('· '+r.note);
+    doCmd('PING');
+  }
+  else { log('✗ 连接失败：'+(r?r.error:'未知')); setConn(false,'未连接：'+(r?r.error:'')); }
 }
 
 function step(i,d){
@@ -1233,7 +1938,12 @@ function step(i,d){
   let v=parseInt(s.value)+d;
   v=Math.max(parseInt(s.min),Math.min(parseInt(s.max),v));
   s.value=v; tag('v'+i,v);
-  doCmd('ARM,J,'+(i+1)+','+v);
+  // 🔴 步进按钮也不能直接发实名 $ARM,J（2026-11-28 修正）：
+  //    连点 10 下就是 10 条「堵住总线 600ms」的命令排队，臂在追一串过期目标 ——
+  //    和滚轮微调是同一个病。走拖动那条路：JD 覆盖式、60ms 节流、永远只认最新目标，
+  //    endDrag 再按差值补几帧 JD 把最后一段走完（连点也不会堆积）。
+  drag(i, s);
+  endDrag(i, s);
 }
 function goInit(i){ api('ARM,J,'+(i+1)+','+({{inits|tojson}})[i]); }
 
@@ -1260,21 +1970,26 @@ const stat = {
   lastFrameId: 0,          // 上一次识别帧号（用来算 FPS）
   lastFrameT: 0
 };
-let CFG = { video_url: '', detections_url: '', camera_on: false, mode: 'serial', baud: 115200 };
+let CFG = { video_url: '', detections_url: '', camera_on: false, mode: 'serial', baud: 115200,
+            connected: false, port: '', link_error: '' };
 let overlayOn = true;
+// CFG 已初始化 → 现在才能安全地去后台同步真实链路状态（见 initLink 的说明）
+initLink();
 
 // 包装 doCmd：统计指令数、记录目标值、更新模式徽章，再调原函数。
 // 为什么不直接改 doCmd 内部？—— 原函数是已验证的控制链路，包一层等于零侵入。
+// 🔴 必须把 opts 原样透传下去：早先这里只写 function(payload)，把 sendDrag 传进来的
+//    {drag:true} 吞掉了 ⇒ 拖动变成「等应答」，既丢跟手又刷满日志。
 const _doCmd0 = doCmd;
-doCmd = function (payload) {
+doCmd = function (payload, opts) {
   stat.cmds++;
-  const m = /^ARM,J,(\d),(\d+)/.exec(payload);
+  const m = /^ARM,(?:JD|J),(\d),(\d+)/.exec(payload);   // JD 拖动也要记目标，否则遥测面板显示滞后
   if (m) stat.targets[+m[1] - 1] = +m[2];
   const modeText = payload === 'STOP' || payload === 'ARM,STOP' ? '急停'
                  : payload === 'RESUME' || payload === 'ARM,RESUME' ? '已恢复'
                  : '指令态';
   tag('pillMode', modeText);
-  return _doCmd0(payload);
+  return _doCmd0(payload, opts);
 };
 
 function setupVideo() {
@@ -1286,6 +2001,10 @@ function setupVideo() {
   // 顶部通道徽章补上波特率（串口模式才有 port 输入框）
   const pe = document.getElementById('port');
   if (pe && CFG.mode === 'serial') tag('pillChan', '串口 ' + pe.value + ' @ ' + CFG.baud);
+
+  // 按钮文案对齐服务端真实状态（否则重启用 --camera 又打不开时，按钮会骗人）
+  camPrevOn = !!CFG.camera_on;
+  syncCamBtn();
 
   if (!CFG.video_url) {
     img.style.display = 'none'; ph.style.display = 'flex';
@@ -1302,6 +2021,14 @@ function setupVideo() {
     img.style.display = 'block'; ph.style.display = 'none';
     badge.textContent = 'LIVE'; badge.classList.add('live');
     tag('vsize', img.naturalWidth + ' × ' + img.naturalHeight);
+    // 容器宽高比跟着真实帧走：CSS 里 object-fit:fill 会把画面拉满容器，
+    // 容器若不是同一比例（例如默认 4:3、视频却是 1920×1080），画面就被压扁。
+    // 取点换算用的是 rect + naturalWidth/Height，数学上不受影响，但人眼看着变形、
+    // 点选时也会误判「我点的是哪」——所以这里把容器比例对齐到真实分辨率。
+    if (img.naturalWidth && img.naturalHeight && img.parentElement) {
+      img.parentElement.style.aspectRatio =
+        img.naturalWidth + ' / ' + img.naturalHeight;
+    }
   };
   img.onerror = function () {
     img.style.display = 'none'; ph.style.display = 'flex';
@@ -1320,6 +2047,78 @@ document.getElementById('streamUrl').addEventListener('keydown', function (e) {
   document.getElementById('camImg').src = v;
   log('视频流地址已改为 ' + v);
 });
+
+// 手输命令：日志面板原来只读，标定要反复摆姿态，没有入口就只能开 ssh 打 curl
+function sendCmdIn() {
+  const el = document.getElementById('cmdIn');
+  const v = (el.value || '').trim().replace(/^\$/, '');   // 有人习惯带 $，替它去掉即可
+  if (!v) return;
+  el.value = '';
+  doCmd(v);
+}
+document.getElementById('cmdIn').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') { e.preventDefault(); sendCmdIn(); }
+});
+
+// 摄像头预览开关：UVC 设备独占，标定 collect 跑起来之前必须把 /dev/video* 让出去
+// 🔴 初值不能硬写 true：服务端重启后 _CAM 可能根本没建起来（索引错、设备被占），
+// 按钮却显示「预览：开」，第一次点下去反而发出 on:false。真相只有一个，从 /api/config 拿。
+let camPrevOn = false;
+function syncCamBtn() {
+  document.getElementById('btnCamPrev').textContent = '预览：' + (camPrevOn ? '开' : '关');
+}
+
+// 六轴温度 / 电压状态条：3 秒一轮，服务端还有 2 秒缓存，实际总线占用很低。
+// 不做拖动特判 —— 拖动期间总线被 JD 占着，后端会回 busy，这一拍自然跳过。
+// 带在途判断：重试后一次请求可能要 3s 以上，别让下一页请求叠着上一页跑。
+let servoInFlight = false;
+async function pollServo() {
+  if (servoInFlight) return;
+  servoInFlight = true;
+  try {
+    const r = await post('/api/servo', {});
+    if (!r || !r.ok) return;
+    const T = r.temp, V = r.vin;
+    for (let i = 0; i < 6; i++) {
+      const el = document.getElementById('st' + i);
+      if (!el) continue;
+      const t = (T && T[i] !== undefined) ? T[i] : null;
+      const v = (V && V[i] !== undefined) ? V[i] : null;
+      let cls = '', tag = '';
+      if (t !== null) {
+        if (t >= 80) { cls = 't-lock'; tag = ' 锁停'; }
+        else if (t >= 70) { cls = 't-hot'; tag = ' 40%速'; }
+        else if (t >= 60) { cls = 't-warn'; tag = ' 70%速'; }
+        else { cls = 't-ok'; }
+      }
+      el.className = 'jstat ' + cls;
+      el.textContent = (t === null ? '温度 --' : t + '℃' + tag)
+                     + ' · ' + (v === null ? '-- V' : (v / 1000).toFixed(1) + ' V');
+    }
+  } finally {
+    servoInFlight = false;
+  }
+}
+setInterval(pollServo, 3000);
+async function toggleCamPrev() {
+  const r = await post('/api/cam', { on: !camPrevOn });
+  if (!r) return;
+  if (!r.ok) { log('✗ ' + r.error); return; }
+  camPrevOn = !camPrevOn;
+  document.getElementById('btnCamPrev').textContent = '预览：' + (camPrevOn ? '开' : '关');
+  const img = document.getElementById('camImg');
+  const ph = document.getElementById('camPh');
+  const badge = document.getElementById('camBadge');
+  if (camPrevOn) {
+    img.src = (CFG.video_url || '/video') + '?t=' + Date.now();
+    log('摄像头预览已打开');
+  } else {
+    img.style.display = 'none'; ph.style.display = 'flex';
+    badge.textContent = 'OFFLINE'; badge.classList.remove('live');
+    tag('vsize', '--');
+    log('摄像头预览已关闭，设备已释放（标定 collect 可以独占）');
+  }
+}
 
 function shot() {
   const img = document.getElementById('camImg');
@@ -1453,8 +2252,9 @@ function onCamClick(e) {
   const rect = img.getBoundingClientRect();
   const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
   if (dx < 0 || dy < 0 || dx > rect.width || dy > rect.height) return;
-  // 显示尺寸 -> 原始分辨率：object-fit:fill 把 640×480 拉伸成容器大小，
-  // 所以 u = 显示横向比例 × naturalWidth，v 同理。
+  // 显示尺寸 -> 原始分辨率：object-fit:fill 把画面拉满容器，
+  // 所以 u = 显示横向比例 × naturalWidth，v 同理（与容器宽高比无关，天然正确）。
+  // 容器比例已在 img.onload 里对齐真实帧，视觉上不再压缩。
   const u = dx / rect.width * img.naturalWidth;
   const v = dy / rect.height * img.naturalHeight;
   ikPoint = {
@@ -1711,6 +2511,15 @@ def api_open():
             _HOST_STATE.update(connected=False, error=str(e))
             return jsonify(ok=False, error=str(e))
     # 串口 / WiFi client：关闭旧连接并新建
+    # 🔴 幂等（2026-11-28）：已经连着、而且请求的端口就是当前端口时，直接回 ok。
+    #    以前这里无条件 close + 重建，用户多点一下「连接」就把正在跑（甚至正在运动）的
+    #    链路拆了重建，表现为「点一下连接，之后超时不断」。重连只在真需要时发生。
+    if _HOST is not None and _MODE == "serial":
+        _req_port = ((request.get_json(force=True, silent=True) or {}).get("port") or "").strip()
+        _cur_port = _HOST_STATE.get("port", "")
+        if _req_port in ("", SERIAL_AUTO, _cur_port):
+            return jsonify(ok=True, port=_cur_port,
+                           note="串口已在连接中，未重建（要强重建请先 /api/close）")
     if _HOST is not None:
         try:
             _HOST.close()
@@ -1781,23 +2590,66 @@ def api_cmd():
         auto_reconnect()                  # 没连就先自动连一次（端口自动探测，无需端口名）
     if _HOST is None:
         return jsonify(ok=False, error="未连接：没找到串口（先确认 CH341 已插入）")
-    is_move = payload.upper().startswith("ARM,J")
+
+    # 🔴 急停穿透：$STOP（底盘）与 $ARM,STOP 不排 cmd_lock。
+    #    否则一条长行程 $ARM,J,5,60000 正在等回帧时，STOP 会排在它后面几十秒 ——
+    #    急停被自己的锁挡住。固件侧已支持「运动中执行 STOP」（队列 + 20ms 泵）。
+    #    这里只能保证帧写进串口，所以文案是「已发送」，不是「已停止」。
+    if payload.upper() in ("STOP", "ARM,STOP"):
+        try:
+            _HOST.cmd_urgent(payload)
+        except Exception as e:
+            return jsonify(ok=False, error=str(e))
+        return jsonify(ok=True, resp="", note=(
+            "急停帧已写入串口（不等回帧）。固件在臂动作期间每 20ms 泵一次接收队列，"
+            "收到后 ~20ms 内下发六轴停帧；要确认真的停了，看 1s 轮询的位置是否不再变化，"
+            "或再发一次 $ARM,STOP（这一条会等回帧，回 OK,ARM,STOP）"))
+
+    # 只有「拖动滑杆」这种 60ms 一发的高频场景才走 fire（前端显式传 drag:true）。
+    # 其余 $ARM,J（按钮/单轴输入/回零位）一律等回帧 —— 固件现在会回 OK / ERR,6 / ERR,7，
+    # 不等就看不到真实结果，等于把「没动」当成「点了但没反应」。
+    is_drag = payload.upper().startswith("ARM,J") and bool(data.get("drag"))
+
+    # 记目标（只用于回读失败时兜底显示，见 _LAST_TARGET）：放在真正下发之前，
+    # 这样即使这条命令回 ERR，界面也知道「你想让它去哪」。
+    _note_target(payload)
+
+    # 🔴 拖动帧永不跳过（2026-11-28 修正）：
+    #    以前这里 `if is_drag and _HOST.cmd_busy(): 跳过`，看似「不发无效帧」，实际代价是
+    #    **拖动彻底不跟手**：1s 一次的 ARM,READ 轮询加运动命令经常占着锁，60ms 一帧的拖动
+    #    十有八九被 skip 掉，只有松手补的那条实名 $ARM,J 真正执行 —— 表现为「拖的时候纹丝不动，
+    #    一松手臂猛然窜到终点」。
+    #    而拖动走的是 fire（只写字节、不拿 cmd_lock、不等回帧），本来就不会抢任何人的回帧，
+    #    skip 省下的只是一次串口写。所以改成一律发出去：跟手优先。
+    #    固件在臂忙时对 JD 回 $ERR,4，那条回帧按回显归属认不上，会被正在等结果的命令丢弃，无害。
 
     def _send_once():
-        # $ARM,J 拖动高频下发，走 fire 只写不等待，保证拖动实时跟手
-        if is_move:
+        if is_drag:
             _HOST.fire(payload)
             return ""
         return _HOST.cmd(payload)
 
+    def _reply(reconnected=False):
+        """把 ok=True 的应答统一包装：ERR 时顺带给一句人话提示。
+
+        🔴 `ok:true` 只表示「帧发出去了、也拿到了自己这条的应答」，不代表成功 ——
+           ERR 那一条必须让页面显示成失败（前端 doCmd 见到 ERR 前缀就打 ✗）。
+           v2 的 ERR 带回显，`$ERR,4,ARM,POS,…` 一眼能看出是哪条命令被拒。
+        """
+        resp = _send_once()
+        extra = {"reconnected": True} if reconnected else {}
+        if isinstance(resp, str) and resp.startswith("ERR,"):
+            return jsonify(ok=True, resp=resp, hint=_err_hint(resp), **extra)
+        return jsonify(ok=True, resp=resp, **extra)
+
     try:
-        return jsonify(ok=True, resp=_send_once())
+        return _reply()
     except Exception as e:
         # 链路已被判失效（CH341 重新枚举、ttyUSB 编号互换）时，自动重连一次再重发。
-        # 只有 _dead_reason 已置位才会真重连：普通 600ms 应答超时不会触发重发。
+        # 只有 _dead_reason 已置位才会真重连：普通应答超时（0.6s / 运动 4s / J5 更久）不会触发重发。
         if auto_reconnect():
             try:
-                return jsonify(ok=True, resp=_send_once(), reconnected=True)
+                return _reply(True)
             except Exception as e2:
                 return jsonify(ok=False, error=str(e2))
         return jsonify(ok=False, error=str(e))
@@ -1810,8 +2662,16 @@ def api_state():
         auto_reconnect()
     if _HOST is None:
         return jsonify(ok=False, error="未连接：没找到串口（先确认 CH341 已插入）")
+    # 🔴 轮询必须让路：若此刻有一条运动命令在等回帧（POS 约 350ms、J5 更久），
+    #    READ 插进去只会被固件回 ERR,4（臂阻塞期间不排队、不执行），这一拍等于白问；
+    #    更关键的是**不能抢走别人的回帧**：rxq 是共享 FIFO，谁先醒谁 pop（见 _CmdLockMixin 的说明）。
+    #    所以这里最多等 0.4s，等不到就这拍不读（明确告诉前端「在动」，不是故障）。
+    #    （v2 起 ERR 带回显，就算真有一帧 ERR,4 被这里 pop 走，那条等在途命令也认不上它。）
     try:
-        resp = _HOST.cmd("ARM,READ")
+        resp = _HOST.cmd("ARM,READ", wait=0.4, timeout=0.3)
+    except _HostBusy:
+        return jsonify(ok=False, busy=True,
+                       error="机械臂正在执行上一条命令（等回帧中），本次跳过读位置 —— 不是故障")
     except Exception as e:
         if not auto_reconnect():
             return jsonify(ok=False, error=str(e))
@@ -1820,6 +2680,24 @@ def api_state():
         except Exception as e2:
             return jsonify(ok=False, error=str(e2))
     parts = resp.split(",")
+    # 固件拒绝回读时 resp 是 $ERR,<code>（如某轴离线 ⇒ 6、读数落死区 ⇒ 5）：
+    # 直接把它翻成「下一步查哪里」，别当成「响应格式不对」。
+    if resp.startswith("ERR,"):
+        # 🔴 ERR,4 是「机械臂正在执行上一条命令」，属于正常节流，不是回读故障。
+        #    以前它和 ERR,6 一起走 estimated 分支，前端就弹「位置回读失败、先查 PB11 收线」，
+        #    而那一刻舵机正在好好地动 —— 典型的误导（2026-11-28 网页日志实测踩到）。
+        #    这里单独按 busy 返回，前端会静默跳过这一拍。
+        if len(parts) > 1 and parts[1].strip() == "4":
+            return jsonify(ok=False, busy=True,
+                           error="机械臂正在执行上一条命令（本次跳过读位置）—— 不是故障")
+        # 🔴 回读失败时不能只报错、让界面彻底失联（2026-11-28）：
+        #    舵机总线回读不通（典型 ERR,6）时 $ARM,READ 永远失败，但**写命令是通的、臂真的在动**。
+        #    此时用「最近一次下发的目标」兜底回填，并明确带 estimated=true + 原因，
+        #    前端会把这些值标成「目标（未回读）」—— 不冒充实测，也不让滑杆停在默认值假死。
+        return jsonify(ok=False, estimated=True,
+                       positions=[int(v) for v in _LAST_TARGET],
+                       target_tag=_TARGET_TAG,
+                       error="$ARM,READ 失败（%s）：%s" % (resp, _err_hint(resp)))
     # 必须显式校验长度：$OK,POS,p1..p6 共 8 段；不足时切片 out-of-range 不抛异常，
     # 只会悄悄返回少于 6 路位置，页面拿到长度不对的数组就等于白问一次。
     if len(parts) < 8:
@@ -1831,9 +2709,108 @@ def api_state():
     return jsonify(ok=True, positions=positions)
 
 
+# 六轴状态缓存。温度与电压**分开计时**：温度要跟手（2s），电压变化极慢（8s）。
+# 合成一条固定 2s 会让 VIN 陪着 TEMP 一起每 2 秒问 6 个舵机，白占总线。
+_SERVO_CACHE = {"temp": None, "temp_t": 0.0, "vin": None, "vin_t": 0.0}
+_SERVO_TEMP_TTL = 2.0
+_SERVO_VIN_TTL = 8.0
+
+
+@app.route("/api/servo", methods=["GET", "POST"])
+def api_servo():
+    """六轴温度 + 母线电压，给关节卡片画状态条。
+
+    为什么不并进 /api/state：READ 已经是每秒一次的高频轮询，TEMP 和 VIN 各要让
+    6 个舵机轮流回话，三条挤在一起会把总线占满，拖动时更容易撞出 ERR,4 / ERR,5。
+    所以独立成低频接口，且温度和电压按各自周期刷新。
+    """
+    global _HOST
+    now = time.time()
+    fresh_t = (_SERVO_CACHE["temp"] is not None
+               and (now - _SERVO_CACHE["temp_t"]) < _SERVO_TEMP_TTL)
+    fresh_v = (_SERVO_CACHE["vin"] is not None
+               and (now - _SERVO_CACHE["vin_t"]) < _SERVO_VIN_TTL)
+    if fresh_t and fresh_v:
+        return jsonify(ok=True, cached=True, temp=_SERVO_CACHE["temp"],
+                       vin=_SERVO_CACHE["vin"], note="")
+    if _HOST is None:
+        auto_reconnect()
+    if _HOST is None:
+        return jsonify(ok=False, error="未连接：没找到串口")
+
+    def six(resp, key, vmax):
+        """把 OK,<KEY>,v1..v6 拆成 6 个整数；格式不对或越界一律当没读到。"""
+        parts = (resp or "").split(",")
+        if len(parts) < 8 or parts[0] != "OK" or parts[1] != key:
+            return None
+        try:
+            v = [int(t) for t in parts[2:8]]
+        except ValueError:
+            return None
+        if any((x < 0 or x > vmax) for x in v):
+            return None
+        return v
+
+    def ask(payload, timeout, tries=2):
+        """读类命令允许重试。
+
+        实测：网页每秒的 READ 轮询与这类命令挨得太近时，ERR,6 会出现——同一时刻
+        连发三条能空一两拍，隔 2 秒再发全部正常。所以这是撞帧，不是线断了。
+        重发一次基本就回来；连续多次失败才是真故障（那时前端会看到 note）。
+        """
+        last = ""
+        for k in range(tries):
+            last = _HOST.cmd(payload, wait=0.4, timeout=timeout)
+            if not (last or "").startswith("ERR,"):
+                return last
+            if k + 1 < tries:
+                time.sleep(0.12)
+        return last
+
+    note = ""
+    if not fresh_t:
+        try:
+            r_temp = ask("ARM,TEMP", 0.8)
+        except _HostBusy:
+            return jsonify(ok=False, busy=True,
+                           error="机械臂正在执行上一条命令，本次跳过读状态")
+        except Exception as e:
+            return jsonify(ok=False, error=str(e))
+        v = six(r_temp, "TEMP", 150)
+        if v is not None:
+            _SERVO_CACHE["temp"] = v
+            _SERVO_CACHE["temp_t"] = now
+        elif (r_temp or "").startswith("ERR,"):
+            note = _err_hint(r_temp)
+
+    # 电压单独兜一层：温度已经读到了就先给温度，别让电压的一次失败把整条打回去
+    if not fresh_v:
+        try:
+            r_vin = ask("ARM,VIN", 1.0)
+        except Exception:
+            r_vin = ""
+        v = six(r_vin, "VIN", 30000)
+        if v is not None:
+            _SERVO_CACHE["vin"] = v
+            _SERVO_CACHE["vin_t"] = now
+
+    if _SERVO_CACHE["temp"] is None and _SERVO_CACHE["vin"] is None:
+        return jsonify(ok=False, error=note or
+                       "读不到舵机状态：$ARM,TEMP 与 $ARM,VIN 都没给出有效回包")
+
+    return jsonify(ok=True, cached=False, temp=_SERVO_CACHE["temp"],
+                   vin=_SERVO_CACHE["vin"], note=note)
+
+
 @app.route("/api/config")
 def api_config():
-    """页面启动配置：视频地址、识别地址、通道信息。纯读，不碰串口。"""
+    """页面启动配置：视频地址、识别地址、通道信息。纯读，不碰串口。
+
+    🔴 必须把真实链路状态一起交给页面（2026-11-28 修正）：
+       服务启动时就已经 open 串口并 PING 成功了，但前端 `let connected=false` 要等用户
+       点「连接」才置真 —— 结果是「点不点都能控制（后端一直在连）、页面却一直显示未连接、
+       滑杆也永远不回填」。连接的真相只有一个：后端 _HOST 在不在。所以由这里下发。
+    """
     return jsonify(
         ok=True,
         video_url=_VIDEO_URL,
@@ -1841,6 +2818,9 @@ def api_config():
         camera_on=_CAM is not None,
         mode=_MODE,
         baud=_HOST_STATE.get("baud", 115200),
+        connected=_HOST is not None,
+        port=_HOST_STATE.get("port", ""),
+        link_error=_HOST_STATE.get("error", ""),
     )
 
 
@@ -1874,158 +2854,21 @@ def api_ik_eye():
     页面可以只关心它、也可以在它异常时给出单独的提示，不互相牵连。
     """
     return jsonify(ok=True, eye=dict(_EYE_INFO, error=_EYE_ERROR),
-                   plane_z=(_EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"]))
+                   plane_z=(_EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"]),
+                   depth_ready=bool(getattr(_CAM, "latest", None) is not None))
 
 
 @app.route("/api/ik/eye/solve", methods=["POST"])
 def api_ik_eye_solve():
-    """像素 + 当前关节角 -> 手眼链 -> 工作台 3D 点 -> IK -> 6 路位置。
+    """旧入口，已并入 /api/ik/solve。
 
-    与 /api/ik/solve 的区别（这是「A」相对「A 退化版」的核心升级）：
-        · 旧：x = center_x + (u/w-0.5)*span_x —— 5 个手工常量，隐含「拍照姿态固定」；
-        · 新：K 反投影出射线 → 用**当前 6 路实际位置**做 FK 得 T_base_end
-              → T_base_cam = T_base_end·X → 与 z=Z 平面求交。
-    因此臂换个姿态再点同一个像素，结果会跟着变 —— 这是对的，因为相机跟着动了。
-
-    可靠性说明：关节角必须来自真实串口 $ARM,READ。若串口没连，宁可直接报错，
-    也不拿初始位顶替 —— 那会算出"看起来对、其实差十几厘米"的坐标。
-    apply=True 时才下发 $ARM,POS，且与旧接口一样先试算后确认。
+    历史上这里有一份**独立实现**：自带 localize、自带 radial_fix、自带 tilt 反算、
+    自带 ARM,POS 下发。页面从头到尾没调过它，而它又慢慢和 /api/ik/solve 长出差异
+    （例如仍拿 plane_z=2.0 去求交、拿不到真实深度）。两条算路并存 = 一份真一份假，
+    迟早有人照着旧的那条调参。现在只保留一层：算路在 _pick_by_eye，
+    本路由原样转调，旧脚本的 URL 不变、行为与页面完全一致。
     """
-    if _EYE is None:
-        return jsonify(ok=False, error=_EYE_ERROR or "眼在手链路未启用（启动加 --eye-in-hand）")
-
-    data = request.get_json(force=True, silent=True) or {}
-    u = float(data.get("u", 0))
-    v = float(data.get("v", 0))
-
-    # 关节角来源：优先页面传来的 positions（刚轮询到的），否则向串口要一次。
-    # 为什么不默认用 _IK_MAP 的常量：$ARM,READ 是唯一能反映"相机此刻在哪"的信息源。
-    positions = data.get("positions")
-    if not (isinstance(positions, list) and len(positions) == 6):
-        if _HOST is None:
-            return jsonify(ok=False,
-                           error="串口未连接，拿不到当前关节角：眼在手定位必须有真实位置"
-                                 "（先点页面「连接」，或等 1s 轮询拿到 $ARM,READ）")
-        try:
-            sresp = _HOST.cmd("ARM,READ")
-            parts = sresp.split(",")
-            if len(parts) < 8:
-                return jsonify(ok=False, error="$ARM,READ 响应异常，取不到 6 路位置：%r" % sresp)
-            positions = [int(t) for t in parts[2:8]]
-        except Exception as e:
-            return jsonify(ok=False, error="读取当前关节角失败：%s" % e)
-    else:
-        positions = [int(p) for p in positions]
-
-    plane_z = data.get("plane_z")
-    plane_z = float(plane_z) if plane_z is not None else (_EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"])
-
-    try:
-        est = _EYE.localize(u, v, positions, plane_z=plane_z)
-    except ValueError as e:
-        # 目标在视野外 / 视线与桌面平行 / 深度离谱，都归成一句能看懂的话
-        return jsonify(ok=False, error=str(e), positions=positions)
-
-    x_raw, y_raw, z = est["x"], est["y"], est["z"]
-
-    # ---- 径向系统偏差修正：把「算近的那 3cm」按比例补出去 ----
-    # 为什么放在这里、而不是改 handeye_geometry.localize：
-    #   localize 是标定链的一环（refk_samples / AX=XB 都用它），往里塞经验系数会
-    #   把 X 污染得不明不白；放在 API 出口，所有消费者（网页点选 / eye_check /
-    #   pick_pipeline）一起受益，而且随时能用 radial_fix=0 关掉对比。
-    # 只改半径不改方位角，理由见 _radial_fix_xy 的注释。
-    try:
-        _k = data.get("radial_fix")
-        _k = float(_k) if _k is not None else _EYE_RADIAL_K
-    except (TypeError, ValueError):
-        _k = _EYE_RADIAL_K
-    x, y = _radial_fix_xy(x_raw, y_raw, _k)
-    radial_shift = math.hypot(x, y) - math.hypot(x_raw, y_raw)
-
-    # 用眼在手算出的 z 参与逆解，而不是 _IK_MAP["z"]：平面已由射线求交确定，
-    # 再套一个手工高度会自相矛盾。
-    #
-    # tilt：夹爪前倾角。0=垂直向下；>0 时腕关节不必退到爪尖正上方 L3 处，
-    # 所以可达半径会明显变大（tilt=5° 约 +1.5cm，tilt=20° 约 +6cm）。
-    #
-    # 🔴 单一真相源：默认**从当前真实位置反算**，不再用 _IK_MAP["tilt"]（恒 0）。
-    # 为什么：tilt 是「当前姿态的固有属性」，不是可自由挑的参数 —— 相机骑在腕上，
-    # 拍照那一刻的倾角决定相机位姿，抓取必须用同一个倾角。用常量 0 会在任何前倾姿态下
-    # 让 r_w 少扣 L3·sin(tilt)（tilt=41° 时约 11cm），d 虚高十几厘米，
-    # 把明明够得着的目标误判成「超出可达范围」（11-16 实测：报 d=26.7，实际 d≈14.8）。
-    # 优先级：请求显式给 tilt > 从 positions 反算 > （无 IK 时）不进来。
-    _tilt_req = data.get("tilt")
-    if _tilt_req is not None:
-        try:
-            tilt = float(_tilt_req)
-        except (TypeError, ValueError):
-            tilt = _IK.tilt_from_positions(positions)
-    else:
-        tilt = _IK.tilt_from_positions(positions)
-    try:
-        angles = _IK.solve(x, y, z=z, wrist=_IK_MAP["wrist"],
-                           claw=_IK_MAP["claw"], tilt=tilt)
-        raw = _IK.to_positions(angles)
-    except Exception as e:
-        return jsonify(ok=False, error="逆解失败：%s" % e, tilt=tilt,
-                       x=round(x, 2), y=round(y, 2), z=round(z, 2),
-                       x_raw=round(x_raw, 2), y_raw=round(y_raw, 2),
-                       radial_k=round(_k, 4), radial_shift=round(radial_shift, 2))
-
-    out_positions, clamped = [], []
-    for i, p in enumerate(raw):
-        lo, hi, _ = POS_RANGES[i]
-        q = max(lo, min(hi, int(p)))
-        if q != int(p):
-            clamped.append(JOINT_NAMES[i])
-        out_positions.append(q)
-
-    out = dict(
-        ok=True,
-        mode="eye_in_hand",
-        pixel=[u, v],
-        x=round(x, 2), y=round(y, 2), z=round(z, 2),
-        x_raw=round(x_raw, 2), y_raw=round(y_raw, 2),
-        radial_k=round(_k, 4), radial_shift=round(radial_shift, 2),
-        tilt=round(tilt, 2),
-        depth=round(est["depth"], 2),
-        positions=out_positions,
-        clamped=clamped,
-        source_positions=positions,
-        placeholder=est["placeholder"],
-        flag=est["flag"],
-        applied=False,
-        resp="",
-    )
-
-    if not data.get("apply"):
-        out["note"] = "仅试算，未下发任何串口命令"
-        if abs(_k - 1.0) > 1e-9:
-            out["note"] += ("；已做径向修正 ×%.3f（%.2f→%.2f cm）"
-                            % (_k, math.hypot(x_raw, y_raw), math.hypot(x, y)))
-        if est["placeholder"]:
-            out["note"] += "；⚠ 标定数据为占位值，坐标不代表真实精度"
-        return jsonify(out)
-
-    if _HOST is None:
-        out["ok"] = False
-        out["error"] = "串口未连接：试算结果已保留，先点页面「连接」再下发"
-        return jsonify(out)
-
-    payload = "ARM,POS,%s" % ",".join(str(int(p)) for p in out_positions)
-    try:
-        out["resp"] = _HOST.cmd(payload)
-    except Exception as e:
-        out["ok"] = False
-        out["error"] = "$ARM,POS 下发失败：%s" % e
-        return jsonify(out)
-
-    out["applied"] = True
-    out["frame"] = payload
-    out["note"] = ("固件已回 OK（作业已受理），六轴由 ArmTask 异步运动"
-                   if out["resp"].startswith("OK")
-                   else "固件未回 OK，请检查链路（帧已发出）")
-    return jsonify(out)
+    return api_ik_solve()
 
 
 @app.route("/api/ik/calib", methods=["POST"])
@@ -2052,6 +2895,221 @@ def api_ik_calib():
     return jsonify(ok=True, changed=changed, map=dict(_IK_MAP))
 
 
+def _pick_by_eye(u, v, img_w, data):
+    """眼在手链路的统一入口：像素 -> 3D -> 逆解。返回 dict，失败时带 _err。
+
+    这一层是「页面点选」和「/api/ik/eye/solve」共用的算路，存在的理由是：
+      · 页面历史上调的是 /api/ik/solve（老线性映射），手眼标定的 X 从来没被用上；
+      · 与其改前端、不如在后端让同一个接口自动升级，页面零改动就吃到标定成果。
+
+    深度取法：若当前取流是 OrbbecStream，就用 **同一帧对齐深度** 在 (u,v) 处
+    局部拟合平面取值；深度缺失/不可信时才退回「与 z=plane_z 求交」。
+    树莓派级别的深度噪声下，前者直接给出真实距离，后者只能靠手工平面高度猜。
+    """
+    if _EYE is None:
+        return {"_err": _EYE_ERROR or "眼在手链路未启用"}
+    if _IK is None:
+        return {"_err": _IK_ERROR or "逆解模块未就绪"}
+
+    positions = data.get("positions")
+    if not (isinstance(positions, list) and len(positions) == 6):
+        if _HOST is None:
+            return {"_err": "串口未连接，拿不到当前关节角：眼在手定位必须有真实位置"}
+        try:
+            sresp = _HOST.cmd("ARM,READ")
+            parts = sresp.split(",")
+            if len(parts) < 8:
+                return {"_err": "$ARM,READ 响应异常：%r" % sresp}
+            positions = [int(t) for t in parts[2:8]]
+        except Exception as e:
+            return {"_err": "读取当前关节角失败：%s" % e}
+    else:
+        positions = [int(p) for p in positions]
+
+    plane_z = data.get("plane_z")
+    plane_z = float(plane_z) if plane_z is not None else (
+        _EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"])
+
+    mode, extra = "plane", {}
+    est = None
+    getter = getattr(_CAM, "latest", None)
+    if getter is not None:
+        depth, K, ts = getter()
+        if depth is not None:
+            try:
+                import handeye_geometry as _hg
+                dw = float(getattr(_CAM, "width", 0) or depth.shape[1])
+                ks = dw / float(img_w) if img_w else 1.0
+                d_mm, q = _hg.depth_at(depth, u, v, patch=9, k_scale=ks)
+                if q["ok"]:
+                    est = _hg.localize_with_depth(_EYE.calib, _EYE.kin, positions,
+                                                  u * ks, v * ks, d_mm, img_w=dw)
+                    est["z"] = est["z"]          # 已由深度定死
+                    mode = "depth"
+                    extra = {"depth_mm": round(d_mm, 1), "depth_n": q["n"],
+                             "depth_rms_mm": round(q["rms_mm"], 2),
+                             "depth_age_s": round(max(0.0, time.time() - ts), 2)}
+            except Exception as e:
+                extra = {"depth_error": str(e)}
+    if est is None:
+        try:
+            est = _EYE.localize(u, v, positions, plane_z=plane_z, img_w=img_w)
+        except ValueError as e:
+            return {"_err": str(e), "positions": positions}
+
+    x, y = _radial_fix_xy(est["x"], est["y"],
+                          float(data.get("radial_fix", _EYE_RADIAL_K) or _EYE_RADIAL_K))
+    # 抓取下探量：深度模式算出的 z 是"你点的那个面的高度"，爪尖默认就停在这个面，
+    # 不自动往下扎（扎多深取决于爪型和你点的是顶面还是侧面）。要下探多少由调用方给，
+    # 负值=往桌面方向扎，例如点 25mm 方块顶面再给 -1.2 就是爪子落到方块腰部。
+    z = est["z"] + float(data.get("grasp_dz", 0.0) or 0.0)
+
+    try:
+        # tilt 优先级：请求显式给 > 从当前真实位置反算。
+        # 反算是"相机此刻的真实倾角"，用于拍照；但抓取高出目标时，倾角是可以自己挑的
+        # （倾角越大 J3 越吃紧，实测 tilt=40° 在 y≈27cm 就直接越限），所以允许覆盖。
+        _tq = data.get("tilt")
+        tilt = float(_tq) if _tq is not None else _IK.tilt_from_positions(positions)
+        angles = _IK.solve(x, y, z=z, wrist=_IK_MAP["wrist"],
+                           claw=_IK_MAP["claw"], tilt=tilt)
+        raw = _IK.to_positions(angles)
+    except Exception as e:
+        return {"_err": "逆解失败：%s" % e, "x": round(x, 2), "y": round(y, 2),
+                "z": round(z, 2), "tilt": tilt}
+
+    out_positions, clamped = [], []
+    for i, p in enumerate(raw):
+        lo, hi, _ = POS_RANGES[i]
+        q = max(lo, min(hi, int(p)))
+        if q != int(p):
+            clamped.append(JOINT_NAMES[i])
+        out_positions.append(q)
+
+    # ---- 安全闸门：只拦物理上不成立的目标 -----------------------------------
+    # 这里曾经有一条 J3_MECH_MAX=820 的硬拒绝，依据是"目标 826 落 827、806 落 816~820"。
+    # 实测把这个依据推翻了：同一固件对 838 落 841、840 落位正常，不认 820 这个数；
+    # 而且真下发 [462,297,895,203,465,681] 时，固件回的是 OK（不是拒绝），
+    # 是 J2/J3/J4 走了一段就停住 —— 属于"这个姿态走不到"，不是"关节号超限"。
+    # 拿关节号当闸门会把合法位姿一起挡掉（y≈27cm 那一片就是这么被挡的），所以撤掉。
+    #
+    # 留下的两条判据都能站住：
+    #   1) 抓取点不能在桌面以下 —— 低于 TIP_MIN_Z 就是撞桌面；
+    #   2) IK 有没有解 —— 由上面的 try/except 负责，没解直接返回"逆解失败"。
+    # J3 只作提示，不再阻断下发。
+    hard = ""
+    if z < TIP_MIN_Z:
+        hard = ("目标 z=%.2fcm 低于桌面安全高度 %.1fcm，继续下去会撞桌面"
+                % (z, TIP_MIN_Z))
+
+    mech = ""
+    if out_positions[2] > J3_MECH_MAX:
+        mech = "J3=%d 偏大，历史上这一档有落不到位的情况" % out_positions[2]
+        # tilt 是这套 IK 里换 J3 余量的旋钮：扫一遍给出"改多少度能更省"的建议。
+        for _t in (0, 5, 10, 15, 20, 25, 30, 35, 40):
+            try:
+                a2 = _IK.solve(x, y, z=z, wrist=_IK_MAP["wrist"],
+                               claw=_IK_MAP["claw"], tilt=float(_t))
+                p2 = [max(POS_RANGES[i][0], min(POS_RANGES[i][1], int(v)))
+                      for i, v in enumerate(_IK.to_positions(a2))]
+            except Exception:
+                continue
+            if p2[2] <= J3_MECH_MAX:
+                extra["alt_tilt_positions"] = p2
+                extra["alt_tilt_deg"] = float(_t)
+                mech += "；tilt=%.0f° 时 J3=%d" % (_t, p2[2])
+                break
+
+    return {"x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
+            "positions": out_positions, "clamped": clamped, "tilt": round(tilt, 2),
+            "mode": mode, "img_w": img_w, "source_positions": positions,
+            "mech_warn": mech, "hard_warn": hard, **extra}
+
+
+def _read_state_positions(retries=4, gap=1.2):
+    """读一次真实六路位置（ARM,READ）；拿不到返回 None。"""
+    for _ in range(retries):
+        try:
+            sresp = _HOST.cmd("ARM,READ")
+            parts = sresp.split(",")
+            if len(parts) >= 8 and parts[0].lstrip("$").startswith("OK"):
+                return [int(t) for t in parts[2:8]]
+        except Exception:
+            pass
+        time.sleep(gap)
+    return None
+
+
+def _move_verified(positions, tol=3, tries=3, settle=3.2):
+    """下发目标位，并用 ARM,READ 闭环把爪尖真正送到位。
+
+    为什么必须闭环：总线舵机的"实际落位"和"指令"之间有一个**随姿态变化**的偏置
+    （实测 J2 每次少 5~9、J3 有时多 11）。1 个位置单位 ≈0.24°，在 25cm 半径上
+    就是 1mm，几个关节一叠加就是 1~2cm —— 这正是"点选抓取总差 2cm"的根因。
+    不是手眼标定错，也不是坐标系换算错：`arm_ik.forward` 与 `Kinematics.fk`
+    算的就是同一个爪尖点、同一组尺寸，数值一致。
+
+    做法：下发 -> 回读真实位置 -> 把 (目标 − 实际) 补进**上一条指令**再下发。
+    舵机的响应近似"指令 + 偏置"，所以直接把偏差补进指令就能一次抵掉。
+
+    ⚠️ 只对 J1~J5 做修正：J6 是夹爪，夹住物体时本来就到不了指令值，
+    强行修正会一直往物体里顶。
+    """
+    target = [int(round(p)) for p in positions]
+    cmd = list(target)
+    hist = []
+    ok_resp = ""
+    for i in range(tries):
+        # 带 ms 参数：默认 800ms 对 90° 级别的摆动太急，容易冲过头。
+        payload = "ARM,POS,%s,2000" % ",".join(str(v) for v in cmd)
+        try:
+            resp = _HOST.cmd(payload)
+        except Exception as e:
+            return dict(ok=False, error="$ARM,POS 下发失败：%s" % e, history=hist)
+        if str(resp).startswith("OK"):
+            ok_resp = resp
+        time.sleep(settle)
+        got = _read_state_positions()
+        if got is None:
+            hist.append(dict(attempt=i + 1, cmd=cmd, got=None, err="回读不到位置"))
+            continue
+        err = [got[k] - target[k] for k in range(6)]
+        hist.append(dict(attempt=i + 1, cmd=cmd, got=got, err=err, resp=resp))
+        if max(abs(e) for e in err[:5]) <= tol:
+            # 收敛后回执取最近一条 OK：补正那一步固件常回 ERR,7（"在线但没动"），
+            # 那是"已到位置、不用再动"的正常结果，不该当成故障吓人。
+            return dict(ok=True, cmd=cmd, got=got, err=err, tries=i + 1,
+                        resp=ok_resp or resp, history=hist)
+        # 纠偏量会一路累加到 cmd 上，必须裁回软限位内，否则可能把指令推出
+        # J1~J5 的合法区间（10~990），固件那边只会夹回来、白跑一轮。
+        cmd = [max(POS_RANGES[k][0], min(POS_RANGES[k][1], cmd[k] - err[k]))
+               if k < 5 else cmd[k] for k in range(6)]
+    last = hist[-1] if hist else {}
+    return dict(ok=False,
+                error="%d 次仍未收敛到 ±%d 位置单位（J1~J5）" % (tries, tol),
+                cmd=last.get("cmd"), got=last.get("got"),
+                err=last.get("err"), tries=tries, history=hist)
+
+
+@app.route("/api/move", methods=["POST"])
+def api_move():
+    """直接下发 6 路位置，并做关节空间闭环（唯一实现，动作原语也走这里）。
+
+    为什么要有这个接口：`_move_verified` 的闭环逻辑只能有一份。
+    网页点选走 /api/ik/solve 用到它，机器人的动作原语（action_primitives）
+    通过 HTTP 也走它 —— 否则两边各写一份"补偏差"，迟早不一致。
+    """
+    if _HOST is None:
+        return jsonify(ok=False, error="串口未连接")
+    data = request.get_json(force=True, silent=True) or {}
+    pos = data.get("positions")
+    if not (isinstance(pos, list) and len(pos) == 6):
+        return jsonify(ok=False, error="positions 必须是 6 个元素的数组")
+    mv = _move_verified(pos)
+    mv["target"] = [int(round(p)) for p in pos]
+    mv.pop("history", None)      # 过程明细不进 HTTP 响应，避免包太大
+    return jsonify(mv)
+
+
 @app.route("/api/ik/solve", methods=["POST"])
 def api_ik_solve():
     """像素 (u,v,w,h) -> 桌面 (x,y) -> IK -> 6 路位置。
@@ -2063,22 +3121,53 @@ def api_ik_solve():
     到位与否靠页面已有的 1s 轮询 /api/state 持续观察，这里绝不假装确认。
     """
     data = request.get_json(force=True, silent=True) or {}
-    try:
-        x, y = pixel_to_table(
-            float(data.get("u", 0)), float(data.get("v", 0)),
-            float(data.get("w", 0)), float(data.get("h", 0)))
-        positions, clamped = solve_to_positions(x, y)
-    except (ValueError, RuntimeError) as e:
-        # 目标过近 / 超出可达范围 / 逆解模块没就绪，都归成「能看懂的一句话」
-        return jsonify(ok=False, error=str(e))
-    except Exception as e:
-        return jsonify(ok=False, error="逆解异常：%s" % e)
+    u = float(data.get("u", 0))
+    v = float(data.get("v", 0))
+    img_w = float(data.get("w", 0) or 0) or None
 
-    out = dict(ok=True, x=round(x, 2), y=round(y, 2), z=_IK_MAP["z"],
-               positions=positions, clamped=clamped, applied=False, resp="")
+    # 优先级：手眼链路（含真实深度）> 老线性映射。
+    # 老映射只是「没开 --eye-in-hand 时别让页面整块瘫掉」的兜底，
+    # 一旦手眼就绪就必须用它 —— 否则标定白做，点选精度仍停在「手工常量」水平。
+    eye = _pick_by_eye(u, v, img_w, data) if _EYE is not None else {"_err": "未启用"}
+    if not eye.get("_err"):
+        out = dict(ok=True, x=eye["x"], y=eye["y"], z=eye["z"],
+                   positions=eye["positions"], clamped=eye["clamped"],
+                   applied=False, resp="", mode=eye["mode"], tilt=eye["tilt"],
+                   solve_path="eye_in_hand", mech_warn=eye.get("mech_warn", ""),
+                   hard_warn=eye.get("hard_warn", ""))
+        for k in ("depth_mm", "depth_n", "depth_rms_mm", "depth_age_s", "depth_error",
+                  "alt_tilt_positions", "alt_tilt_deg"):
+            if k in eye:
+                out[k] = eye[k]
+        if eye["mode"] == "plane":
+            out["note"] = ("手眼链路（平面模式）：当前取流没有可用深度，"
+                           "按 z=%.2f cm 求交" % eye["z"])
+        else:
+            out["note"] = ("手眼链路（深度模式）：用该像素实测距离 %.1f mm 定 3D 点，"
+                           "不依赖抓取平面假设" % eye["depth_mm"])
+    else:
+        # 兜底：老线性映射。只有手眼链路明确报错（没开 / 没串口 / 目标越界）才走到这里，
+        # 且必须在返回里写清 solve_path=linear，避免把「退化算法」当成「标定成果」。
+        try:
+            x, y = pixel_to_table(u, v,
+                                  float(data.get("w", 0) or 0), float(data.get("h", 0) or 0))
+            positions, clamped = solve_to_positions(x, y)
+        except (ValueError, RuntimeError) as e:
+            # 目标过近 / 超出可达范围 / 逆解模块没就绪，都归成「能看懂的一句话」
+            return jsonify(ok=False, error=str(e), eye_error=eye.get("_err", ""))
+        except Exception as e:
+            return jsonify(ok=False, error="逆解异常：%s" % e,
+                           eye_error=eye.get("_err", ""))
+        out = dict(ok=True, x=round(x, 2), y=round(y, 2), z=_IK_MAP["z"],
+                   positions=positions, clamped=clamped, applied=False, resp="",
+                   mode="linear", solve_path="linear", eye_error=eye.get("_err", ""))
+        if not data.get("apply"):
+            out["note"] = "仅试算（老线性映射）：%s" % eye.get("_err", "")
+            return jsonify(out)
 
     if not data.get("apply"):
-        out["note"] = "仅试算，未下发任何串口命令"
+        out["note"] = ((out.get("note", "") + "；仅试算，未下发任何串口命令")
+                       .lstrip("；"))
         return jsonify(out)
 
     if _HOST is None:
@@ -2086,32 +3175,47 @@ def api_ik_solve():
         out["error"] = "串口未连接：试算结果已保留，先点页面「连接」再下发"
         return jsonify(out)
 
-    payload = "ARM,POS,%s" % ",".join(str(int(p)) for p in positions)
-    try:
-        out["resp"] = _HOST.cmd(payload)
-    except Exception as e:
+    # 只拦物理上不成立的目标（低于桌面）。J3 偏大现在只是提示，照样下发 ——
+    # 判断"走不走得到"是固件和实测的事，不是拿一个关节号一刀切。
+    if out.get("hard_warn"):
         out["ok"] = False
-        out["error"] = "$ARM,POS 下发失败：%s" % e
+        out["error"] = "拒绝下发：" + out["hard_warn"]
         return jsonify(out)
 
-    out["applied"] = True
-    out["frame"] = payload
-    if not out["resp"].startswith("OK"):
-        out["note"] = "固件未回 OK，请检查链路（帧已发出）"
+    # 闭环下发：不再"发完就当到了"。落位偏置随姿态变，补一刀才算真到位。
+    mv = _move_verified(positions)
+    out["applied"] = bool(mv.get("ok"))
+    out["frame"] = "ARM,POS,%s" % ",".join(str(int(p)) for p in positions)
+    out["move_tries"] = mv.get("tries")
+    out["state_positions"] = mv.get("got") or []
+    if mv.get("ok"):
+        out["resp"] = mv.get("resp", "OK")
+        out["note"] = ("闭环到位：%d 次收敛，J1~J5 残差 %s 位置单位"
+                       % (mv["tries"], [v for v in mv["err"][:5]]))
     else:
-        out["note"] = "固件已回 OK（作业已受理）；六轴由 ArmTask 异步运动，页面 1s 轮询会持续刷新实际位置"
+        out["resp"] = (mv.get("resp") or "")
+        out["error"] = mv.get("error", "闭环下发失败")
+        out["ok"] = False
+        out["state_positions"] = mv.get("got") or []
+        return jsonify(out)
 
-    # 回读一次 $ARM,READ：只展示「当下瞬时值」，绝不冒充到位确认。
-    out["state_positions"] = []
-    out["state_note"] = ""
+    # 夹爪是否真夹到东西：J6 合到底（≈681）说明爪里是空的。
+    # 这一条是被"以为搬成功了、其实方块没动"打出来的，不能再靠猜。
     try:
-        sresp = _HOST.cmd("ARM,READ")
-        parts = sresp.split(",")
-        if len(parts) >= 8:
-            out["state_positions"] = [int(t) for t in parts[2:8]]
-            out["state_note"] = "运动中的瞬时值，非最终到位；最终值看页面 1s 轮询"
-    except Exception:
-        out["state_note"] = "$ARM,READ 回读失败（不影响已下发的目标）"
+        j6_cmd = int(positions[5])
+        j6_got = int(out["state_positions"][5]) if len(out["state_positions"]) >= 6 else None
+        if j6_got is not None:
+            if j6_cmd >= CLAW_CLOSED - 10:          # 这一趟是要闭合的
+                out["gripped"] = abs(j6_got - CLAW_CLOSED) > 8
+                out["grasp_note"] = ("夹住了（J6 停在 %d，回不到全闭 %d）" % (j6_got, CLAW_CLOSED)
+                                     if out["gripped"]
+                                     else "爪里是空的（J6 已到全闭 %d）" % CLAW_CLOSED)
+            else:                                    # 这一趟是要张开的
+                out["gripped"] = None
+                out["grasp_note"] = "本条是张开动作，不判夹取"
+    except Exception as e:
+        out["grasp_note"] = "夹取判定跳过：%s" % e
+
     return jsonify(out)
 
 
@@ -2143,12 +3247,18 @@ def video_feed():
     Content-Type: image/jpeg 与二进制负载，通过 HTTP 长连接持续推送。
     """
     if _CAM is None:
-        return Response("未启用本地摄像头（启动时加 --camera 0）", status=503,
+        return Response("未启用本地摄像头（启动时给 --camera <索引或 /dev/v4l/by-id/... 路径>）", status=503,
                         mimetype="text/plain; charset=utf-8")
 
     def gen():
-        while True:
-            jpg = _CAM.get_jpeg()
+        # 快照 + 身份比对：预览被关掉时 _CAM 会被置 None 并换新对象，
+        # 直接读全局会在下一轮变成 NoneType 抛错，werkzeug 打一屏堆栈、浏览器只看到 OFFLINE。
+        # 这里拿住当前对象，一旦它不再是全局的那个就自己收摊，不报错。
+        cam = _CAM
+        if cam is None:
+            return
+        while _CAM is cam:
+            jpg = cam.get_jpeg()
             if jpg:
                 yield (b"--frame\r\n"
                        b"Content-Type: image/jpeg\r\n"
@@ -2159,13 +3269,43 @@ def video_feed():
     return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
+@app.route("/api/cam", methods=["POST"])
+def api_cam():
+    """本地摄像头预览开关。
+
+    为什么要开关：UVC 是独占设备，一个进程打开后别人 open 就会失败。
+    手眼标定的 collect 子命令需要自己开 /dev/video*，预览不关它必然报
+    "打不开摄像头"。所以给页面一个显式的让路按钮，而不是让人去 kill 进程。
+    """
+    global _CAM
+    data = request.get_json(force=True, silent=True) or {}
+    want = bool(data.get("on"))
+
+    if not want:
+        if _CAM is not None:
+            _CAM.stop()
+            _CAM = None
+        return jsonify(ok=True, on=False, note="预览已关闭，摄像头已释放")
+
+    if _CAM is not None:
+        return jsonify(ok=True, on=True)
+    if _CAM_SRC is None:
+        return jsonify(ok=False, error="启动时没给 --camera / --orbbec，本地摄像头不可用（外部流用 --video-url）")
+    try:
+        _CAM = OrbbecStream() if _CAM_SRC == "orbbec" else CameraStream(_CAM_SRC)
+        return jsonify(ok=True, on=True)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e))
+
+
 def main():
     # global 必须放在函数最前面：下面的 --radial-fix help 要读 _EYE_RADIAL_K 的当前值，
     # 而「用到了才声明 global」在 Python 里是 SyntaxError（used prior to global declaration）。
-    global _MODE, _WIFI_ADDR, _CAM, _VIDEO_URL, _DETECTIONS_URL, _HOST, _EYE_RADIAL_K
+    global _MODE, _WIFI_ADDR, _CAM, _CAM_SRC, _VIDEO_URL, _DETECTIONS_URL, _HOST, _EYE_RADIAL_K
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("serial", nargs="?", default=None, help="STM32 串口号，如 COM7")
+    ap.add_argument("serial", nargs="?", default=None,
+                    help="STM32 串口号：Windows 如 COM7，Linux 如 /dev/ttyUSB0；留空自动探测")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--wifi", help="旧式 WiFi client 通道，如 192.168.4.1:9000（ESP 自建热点）")
     ap.add_argument("--tcp-server", type=int, nargs="?", const=9000,
@@ -2173,7 +3313,12 @@ def main():
     ap.add_argument("--host", default="0.0.0.0", help="监听地址，默认 0.0.0.0")
     ap.add_argument("--port", type=int, default=5000, help="HTTP 端口，默认 5000")
     ap.add_argument("--camera", default=None, metavar="ID",
-                    help="PC 阶段用本地摄像头出 MJPEG 画面，如 --camera 0")
+                    help="本地摄像头：PC 用索引如 0；鲲鹏用索引或 /dev/v4l/by-id/... "
+                         "（节点号会随重插移位，路径不会）")
+    ap.add_argument("--orbbec", action="store_true",
+                    help="用奥比中光 Gemini E 的 SDK 一体化取流（彩色+已对齐深度，640x360）。"
+                         "开了它就不用 --camera：彩色和深度来自同一条 pipeline，"
+                         "点选可以读真实深度，不再依赖抓取平面假设")
     ap.add_argument("--video-url", default="",
                     help="鲲鹏阶段用外部 MJPEG 地址，如 http://板IP:8080/video")
     ap.add_argument("--detections-url", default="",
@@ -2224,9 +3369,12 @@ def main():
     else:
         _MODE = "serial"
         # 串口号：命令行给了就用；没给（或写 auto）就自动探测，优先 by-id 稳定别名。
+        # 探测不到时的兜底必须分平台：Windows 习惯是 COM7，鲲鹏板上是 /dev/ttyUSB0。
+        # 以前不分平台一律写 "COM7"，在板上会打印「串口 COM7 未连接」—— 板子上
+        # 根本没有 COM 口，这行字是纯误导（2026-11-28 实测踩到）。
         port = args.serial
         if not port or port == SERIAL_AUTO:
-            port = detect_serial_port() or "COM7"
+            port = detect_serial_port() or ("COM7" if os.name == "nt" else "/dev/ttyUSB0")
         _HOST_STATE["port"] = port
         _HOST_STATE["baud"] = args.baud
         chan_desc = "串口 %s @ %d baud" % (port, args.baud)
@@ -2248,7 +3396,17 @@ def main():
     # 开两次会失败；鲲鹏阶段更不能和 detector_service 抢同一个 /dev/video0）。
     if args.video_url:
         _VIDEO_URL = args.video_url.strip()
+    elif args.orbbec:
+        # 一体化取流：彩色与深度同帧，点选可读真实距离。此时**不再打开 UVC 彩色**，
+        # 否则两路抢 USB2.0 带宽，且两路不是同一时刻曝光。
+        _CAM_SRC = "orbbec"
+        try:
+            _CAM = OrbbecStream()
+            _VIDEO_URL = "/video"
+        except Exception as e:
+            print("  [警告] Gemini E 一体化取流启动失败：%s（页面仍可正常控制）" % e)
     elif args.camera is not None:
+        _CAM_SRC = args.camera          # 记下来：页面「预览」开关关掉后要能重新打开
         try:
             _CAM = CameraStream(args.camera)
             _VIDEO_URL = "/video"
@@ -2295,7 +3453,7 @@ def main():
     if _VIDEO_URL:
         print("  视频：%s%s" % (_VIDEO_URL, "（本地摄像头）" if _CAM else "（外部流）"))
     else:
-        print("  视频：未接入（PC 加 --camera 0 ｜ 鲲鹏加 --video-url http://板IP:8080/video）")
+        print("  视频：未接入（本地加 --camera <索引或 by-id 路径> ｜ 外部流加 --video-url）")
     if _DETECTIONS_URL:
         print("  识别：%s" % _DETECTIONS_URL)
     print("  逆解：%s" % ik_desc)
