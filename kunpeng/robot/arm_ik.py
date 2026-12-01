@@ -146,6 +146,50 @@ class ArmIK:
             fy += ec * math.sin(psi)
         return (fx, fy, ez)
 
+    def forward_pose(self, angles):
+        """6 关节(链接角 t1u/t2u/t3u + tilt, 度) -> 末端位姿 (R, t)，基座系、t 单位 cm。
+
+        为什么必须单独有这个函数：手眼标定 AX=XB 要的是**完整 6 自由度**位姿，
+        只有 (x,y,z) 是解不出相机相对末端旋转的。
+
+        坐标系约定（刻意不套 J4 的符号，避免约定搞反）：
+            原点 t = J4 轴与臂平面的交点（腕心）；J4 / J5 转动时该点不动，
+                     所以这个系是**刚性挂在腕部连杆**上的 —— 这是能用于 AX=XB 的前提。
+            z_ee  = 工具轴，只由 (t1, tilt) 决定：竖直向下为 tilt=0
+            x_ee  = 臂平面法向，只由 t1 决定，天然与 z 垂直
+            y_ee  = z × x
+
+        🔴 不要用「爪尖 − 腕心」来定 z：forward() 里爪尖带 wrist_ecc 侧偏，
+           而该侧偏的水平分量按 cos(tilt) 衰减，会让 z 随 tilt 多转约 3°。
+           那不是刚体，喂给 AX=XB 会污染旋转。侧偏对相机安装来说只是常数，
+           会被解出来的 X 一并吸收，所以这里一律不碰它。
+        """
+        t1u = angles[0]
+        t2u, t3u, tilt = angles[1], angles[2], angles[3]
+
+        t1 = math.radians(t1u + 90.0)
+        t2 = math.radians(t2u + 90.0)
+        t3 = math.radians(t3u + 90.0)
+        t4 = math.radians(tilt - 90.0)          # 与 forward() 内部完全一致
+
+        # 腕心（J4 轴与臂平面交点），只由 J1~J3 决定
+        wr = self.L1 * math.cos(t2) + self.L2 * math.cos(t3)
+        wz = self.H + self.L1 * math.sin(t2) + self.L2 * math.sin(t3)
+        origin = (wr * math.cos(t1), wr * math.sin(t1), wz)
+
+        z = (math.cos(t4) * math.cos(t1),
+             math.cos(t4) * math.sin(t1),
+             math.sin(t4))
+        x = (-math.sin(t1), math.cos(t1), 0.0)
+        y = (z[1] * x[2] - z[2] * x[1],
+             z[2] * x[0] - z[0] * x[2],
+             z[0] * x[1] - z[1] * x[0])
+
+        R = ((x[0], y[0], z[0]),
+             (x[1], y[1], z[1]),
+             (x[2], y[2], z[2]))
+        return R, origin
+
     # ---- 角度 <-> 总线位置 ----
     def _deg_to_pos(self, name, deg):
         """单个关节物理角(度) -> 总线位置 0~1000（线性，不夹紧，限位交 servo_bus 安全软限位）。"""

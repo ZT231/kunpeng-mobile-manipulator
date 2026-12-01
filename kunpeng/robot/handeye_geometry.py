@@ -1,7 +1,7 @@
 """眼在手（eye-in-hand）几何：像素 + 相机内参 + 关节角 + 手眼矩阵 X -> 工作台 3D 点。
 
 这个文件是 `handeye_X.json` 的**消费者**（consumer）。为什么要单独一个文件：
-    handeye_calib.py 只负责"产出 X"，它从不知道 X 拿来干什么；
+    handeye_collect.py 只负责"产出 X"，它从不知道 X 拿来干什么；
     web_control.py 负责"服务页面"，不该被一堆矩阵运算搅乱。
     中间这层纯数学单独成文件，才能本机单元测试、才能在没硬件时用占位 X 跑通。
 
@@ -56,6 +56,13 @@ import math
 import os
 
 import numpy as np
+
+# OpenCV 只在「连通域分割物体」时用到（object_above_table）。做成可选依赖：
+# 纯几何求解、localize、localize_with_depth 都不需要它，缺 cv2 时那些功能照常能用。
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +173,7 @@ class CalibData:
 def load_calib(X_path, K_path):
     """从两个 JSON 读出手眼 X 与相机内参 K；缺字段就抛一条能看懂的错误。
 
-    为什么分开读两个文件：X 由 handeye_calib.py solve 产出，K 由 intrinsics 产出，
+    为什么分开读两个文件：X 由 handeye_collect.py solve --write 产出，K 由 intrinsics 产出，
     它们本来是两个独立产物、可以分别重做；强行合成一个文件会导致重标内参时
     不得不重解 X（其实没必要）。
     """
@@ -181,7 +188,7 @@ def load_calib(X_path, K_path):
         dk = json.load(f)
 
     if "X_matrix" not in dx:
-        raise ValueError("%s 里没有 X_matrix 字段（应由 handeye_calib.py solve 生成）" % X_path)
+        raise ValueError("%s 里没有 X_matrix 字段（应由 handeye_collect.py solve --write 生成）" % X_path)
     # 2026-11-10 新增：solve 现在会给结果打 valid 标记。被判无效的 X 绝不能进链路 ——
     # 它的矩阵本身是正交的，能骗过下面的矩阵合法性检查，但坐标会错十几厘米。
     # 老文件没有这个字段（get 返回 None），按"未判定"放行，保持向后兼容。
@@ -190,11 +197,11 @@ def load_calib(X_path, K_path):
         raise ValueError(
             "%s 被判为无效解（status=%s）：%s。请重新采集并 solve，别拿它算坐标。"
             % (X_path, dx.get("status", "UNKNOWN"), why))
-    # 内参文件兼容两种写法：camera_matrix（handeye_calib intrinsics 的输出）
+    # 内参文件兼容两种写法：camera_matrix（handeye_collect --write 的输出）
     # 与 mtx（部分 OpenCV 教程习惯），避免因为名字不同就读不进来。
     K_raw = dk.get("camera_matrix", dk.get("mtx", dk.get("K")))
     if K_raw is None:
-        raise ValueError("%s 里没有 camera_matrix 字段（应由 handeye_calib.py intrinsics 生成）" % K_path)
+        raise ValueError("%s 里没有 camera_matrix 字段（应由 handeye_collect --write 生成）" % K_path)
 
     X = np.asarray(dx["X_matrix"], dtype=float)
     K = np.asarray(K_raw, dtype=float)
@@ -209,11 +216,14 @@ def load_calib(X_path, K_path):
     ok, problems = cal.matrix_ok()
     if not ok:
         raise ValueError("标定数据不合法：" + "；".join(problems))
+    # 内参对应哪一档分辨率：像素换算要用它做基准，不能假定 1920
+    isz = dk.get("image_size") or dx.get("image_size")
+    cal.image_size = [float(t) for t in isz] if isz else [1920.0, 1080.0]
     return cal
 
 
 # ---------------------------------------------------------------------------
-# 正运动学：位置 -> 末端位姿（与 handeye_calib.fk_gripper2base 同一模型）
+# 正运动学：位置 -> 末端位姿（与 handeye_collect.pose_from_positions 同一模型）
 # ---------------------------------------------------------------------------
 class Kinematics:
     """把 6 路位置换算成末端位姿 T_base_end，供手眼链使用。
@@ -221,7 +231,7 @@ class Kinematics:
     大白话：给定六个舵机各自被推到哪，算出"手尖现在在底座坐标系的哪里、朝哪"。
     规范定义：正运动学（Forward Kinematics, FK）q ↦ T_base_end(q) ∈ SE(3)。
 
-    为什么不用 handeye_calib 里那份：那份是标定脚本自用的、尺寸常量写死在文件顶部；
+    为什么不另写一份常量表：尺寸只认 arm_params.json 一处；
     这里读 arm_params.json，与 web_control.py / arm_ik.py 共用同一份标定表，
     避免"标定用 A 尺寸、定位用 B 尺寸"这种最难查的偏差。
     """
@@ -250,7 +260,7 @@ class Kinematics:
         """6 路位置(位置单位) -> 6 路物理绝对角(度)。
 
         为什么要这一步：arm_params.json 存的是"舵机角度"（J3 相对大臂、J4 相对小臂），
-        而 FK 公式用的是"绝对俯仰角"。换算关系与 handeye_calib.positions_to_physical 一致：
+        而 FK 公式用的是"绝对俯仰角"。换算关系与 arm_ik.ArmIK.positions_to_solve_angles 一致：
             θ1 = s1
             θ2 = s2
             θ3 = s3 + θ2
@@ -288,7 +298,7 @@ class Kinematics:
         # 🔴 俯仰角取 -t4（11-10 修）：位置公式里 L3 方向是 (cos t4, +sin t4)，
         #   而 Ry(a)·(1,0,0) = (cos a, −sin a)，符号天生相反；要让末端 X 轴与
         #   L3 指向一致只能取 -t4。写成 +t4 会让末端姿态随 θ4 反向转（镜像），
-        #   手眼标定解不干净（实机残差 16.7mm）。与 handeye_calib.fk_gripper2base 同步。
+        #   手眼标定解不干净。与 handeye_collect.pose_from_positions 保持同一模型。
         c1, s1 = math.cos(t1), math.sin(t1)
         c4, s4 = math.cos(t4), math.sin(t4)
         Rz = np.array([[c1, -s1, 0], [s1, c1, 0], [0, 0, 1]], dtype=float)
@@ -334,6 +344,162 @@ def ray_plane_intersect(origin, direction, plane_z):
     return lam
 
 
+def depth_at(depth_mm, u, v, patch=9, k_scale=1.0):
+    """从深度图里取 (u,v) 处的稳健深度（mm），返回 (depth_mm, 质量信息)。
+
+    为什么不直接取一个像素：单像素深度带着光子噪声、量化台阶和边缘飞点，
+    同一处连拍抖动可以到 ±3mm；而抓取要的是"这个点所在的表面在哪"。
+    做法：取 patch×patch 邻域的有效点，先在相机系里最小二乘拟合局部平面，
+    再把这个平面在 (u,v) 处求值。平面拟合同时给出残差，能反过来暴露
+    "这一片不是平面"（贴着物体边缘、或跨了桌沿）——这种点宁可报不可信。
+
+    返回 (depth_mm_float, {"n": 有效点数, "rms_mm": 平面残差, "ok": 是否可信})。
+    """
+    import numpy as _np
+    d = _np.asarray(depth_mm)
+    if d.ndim != 2:
+        raise ValueError("深度图必须是二维数组")
+    h, w = d.shape
+    half = max(1, int(patch) // 2)
+    u, v = int(round(u * k_scale)), int(round(v * k_scale))
+    u0, u1 = max(0, u - half), min(w, u + half + 1)
+    v0, v1 = max(0, v - half), min(h, v + half + 1)
+    if u0 >= u1 or v0 >= v1:
+        raise ValueError("像素 (%d,%d) 不在深度图范围内（%dx%d）" % (u, v, w, h))
+    sub = d[v0:v1, u0:u1].astype(_np.float32)
+    ys, xs = _np.where(sub > 0)
+    if ys.size < 6:
+        raise ValueError("该点附近有效深度太少（%d 个），深度缺失" % ys.size)
+    z = sub[ys, xs] / 1000.0
+    # 用归一化像素先算方向，再乘深度得到相机系点（不需要内参也能拟合平面方向，
+    # 但要把内参带进来才好求值，所以这里用"像素→射线"比例近似，误差在 1/1000 量级）
+    px = xs + u0 - u
+    py = ys + v0 - v
+    P = _np.stack([px * z, py * z, z], 1)          # 以焦距为单位的方向×深度
+    c0 = P.mean(0)
+    try:
+        _u_, _s_, Vt = _np.linalg.svd(P - c0, full_matrices=False)
+        n = Vt[2]
+        rms = float(_np.sqrt(_np.mean((((P - c0) @ n) ** 2))))
+    except Exception:
+        n, rms = _np.array([0, 0, 1.0]), 999.0
+    if abs(n[2]) < 1e-6:
+        raise ValueError("该处深度面几乎与光轴平行，取不到稳定值")
+    # 平面方程 n·(P-c0)=0；求 (px,py)=(0,0) 时的 z
+    # n0*px*z + n1*py*z + n2*z = n·c0  →  z = n·c0 / n2   (px=py=0)
+    z_val = float((n @ c0) / n[2])
+    info = {"n": int(ys.size), "rms_mm": rms * 1000.0,
+            "ok": bool(ys.size >= 12 and rms * 1000.0 < 6.0 and z_val > 0)}
+    return z_val * 1000.0, info
+
+
+def object_above_table(depth_mm, calib, kin, positions, K, table_z_cm=0.0,
+                       min_height_cm=0.8, img_w=640.0, max_radius_cm=32.0):
+    """把整幅深度图投到基座系，返回"高于桌面且在臂可达范围内"的连通块。
+
+    为什么必须限定可达半径：深度图里高于桌面的东西远不止待抓物 ——
+    笔记本、纸箱、墙面全都比桌面高，而且彼此连通。不加范围限制，
+    最大的那个"物体"永远是背景，报出来的 54x26x10cm 毫无意义。
+
+    返回 list，每项 {x, y, z_top, w_cm, d_cm, h_cm, vol_cm3, n_px}，按点数降序。
+    w_cm/d_cm 是水平外接边长，h_cm 取 z 的 5%~95% 分位差（外接会虚高），
+    vol_cm3 只是外接盒体积，仅供参考，不等于真实体积。
+    """
+    import numpy as _np
+    d = _np.asarray(depth_mm).astype(_np.float32) / 1000.0
+    if cv2 is None:
+        raise RuntimeError("需要 opencv 才能做连通域分析")
+    h, w = d.shape
+    # K 允许两种形态：3x3 矩阵（本项目 camera_matrix）或 SDK 上报的 dict{fx,fy,cx,cy}。
+    # 不统一就会在 float(dict) 上直接崩 —— 而这两条来源都是"合法内参"。
+    if isinstance(K, dict):
+        K = _np.array([[K["fx"], 0, K["cx"]],
+                       [0, K["fy"], K["cy"]],
+                       [0, 0, 1]], dtype=float)
+    K = _np.asarray(K, dtype=float)
+    T_be = kin.fk_positions(positions)
+    T_be_m = T_be.copy()
+    T_be_m[:3, 3] = T_be_m[:3, 3] / 100.0
+    T_bc = T_be_m @ calib.X
+    R, t = T_bc[:3, :3], T_bc[:3, 3]
+    vs, us = _np.where(d > 0)
+    if vs.size < 500:
+        return []
+    z = d[vs, us]
+    P = _np.stack([(us - K[0, 2]) / K[0, 0] * z,
+                   (vs - K[1, 2]) / K[1, 1] * z, z], 1)
+    B = (R @ P.T).T + t
+    above = B[:, 2] > (table_z_cm / 100.0 + min_height_cm / 100.0)
+    if above.sum() < 200:
+        return []
+    mask = _np.zeros((h, w), _np.uint8)
+    mask[vs[above], us[above]] = 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _np.ones((7, 7), _np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _np.ones((5, 5), _np.uint8))
+    n, lab, stats, cen = cv2.connectedComponentsWithStats(mask, 8)
+    out = []
+    for li in range(1, n):
+        sel = (lab[vs, us] == li)
+        if sel.sum() < 250:
+            continue
+        Q = B[sel]
+        cx, cy = Q[:, 0].mean() * 100, Q[:, 1].mean() * 100
+        # 可达范围闸门：超出臂展的东西不可能是抓取目标，直接不报
+        if (cx * cx + cy * cy) ** 0.5 > max_radius_cm or cy < 0:
+            continue
+        lo, hi = Q.min(0), Q.max(0)
+        size = (hi - lo) * 100.0
+        z5, z95 = np.percentile(Q[:, 2], 5) * 100, np.percentile(Q[:, 2], 95) * 100
+        out.append({
+            "x": float(cx), "y": float(cy),
+            "z_top": float(z95),
+            "w_cm": float(size[0]), "d_cm": float(size[1]),
+            "h_cm": float(max(0.0, z95 - max(z5, table_z_cm))),
+            "vol_cm3": float(size[0] * size[1] * size[2]), "n_px": int(sel.sum()),
+        })
+    out.sort(key=lambda r: -r["n_px"])
+    return out
+
+
+def localize_with_depth(calib, kin, positions, u, v, depth_mm, img_w=640.0):
+    """用深度图的实测距离算 3D 点，不需要"抓取平面"这个假设。
+
+    大白话：射线法要知道"打在桌面的哪一层"，所以得给 plane_z；
+           深度相机直接告诉你这一点离相机多远，平面假设就不需要了。
+    规范定义：P_base = T_base_end(q) · X · (d·K_s^-1·[u,v,1])，
+             其中 d 是该像素的深度（m），K_s 是按当前图像宽缩放的 K。
+
+    img_w 是传入像素所在图像的宽度：X 与手眼链与分辨率无关，但 K 是按 1920 存的，
+    640×360 的深度图必须把 K 缩 1/3 再用（实测 cx/fx 严格按 3 倍吻合，可直接缩）。
+
+    返回 dict：x/y/z（cm，基座系）、depth_cm、T_base_end、T_base_cam。
+    深度无效（0）或超出合理范围时报错，不返回"看起来对"的坐标。
+    """
+    if not (depth_mm and float(depth_mm) > 0):
+        raise ValueError("该像素没有有效深度（0 表示深度缺失），换个点或先补洞")
+    s = float(img_w) / 1920.0
+    K = np.asarray(calib.K, dtype=float).copy()
+    K[0, :] *= s
+    K[1, :] *= s
+    d_m = float(depth_mm) / 1000.0
+    p_cam = np.linalg.inv(K) @ np.array([float(u), float(v), 1.0]) * d_m
+    T_be = kin.fk_positions(positions)
+    T_be_m = T_be.copy()
+    T_be_m[:3, 3] = T_be_m[:3, 3] / 100.0
+    T_bc = T_be_m @ calib.X
+    p_base = T_bc[:3, :3] @ p_cam + T_bc[:3, 3]
+    return {
+        "x": float(p_base[0] * 100.0),
+        "y": float(p_base[1] * 100.0),
+        "z": float(p_base[2] * 100.0),
+        "depth_cm": float(d_m * 100.0),
+        "T_base_end": T_be.tolist(),
+        "T_base_cam": T_base_cam_to_list(T_bc),
+        "placeholder": calib.placeholder,
+        "flag": calib.flag_text(),
+    }
+
+
 class EyeInHandLocalizer:
     """把"像素 + 当前位置 + 标定数据"变成"工作台坐标"，就是眼在手定位器。
 
@@ -351,13 +517,16 @@ class EyeInHandLocalizer:
         self.min_depth = float(min_depth)
         self.max_depth = float(max_depth)
 
-    def localize(self, u, v, positions, plane_z=None):
+    def localize(self, u, v, positions, plane_z=None, img_w=None):
         """像素 -> 工作台 (x, y, z) cm。返回 dict，含可视化需要的中间量。
 
         参数：
-            u, v     像素坐标（原图分辨率下的整数）
+            u, v     像素坐标（**img_w 那档分辨率**下的像素）
             positions   6 路位置（来自 /api/state，即当前构型）
             plane_z  抓取平面高度 cm，必须显式传入（已取消 grab_height 默认值）
+            img_w    该像素所在图像的宽度。K 是按 1920 存的，推流缩到 960 或深度档 640
+                     时像素尺度差 2~3 倍，不换算就等于把整幅图当成了中心附近 ——
+                     这是「点选能算出一个值、但偏得离谱」的经典原因。默认按 1920 处理。
 
         返回字段：
             x, y, z       工作台坐标（cm）
@@ -371,14 +540,21 @@ class EyeInHandLocalizer:
         if len(positions) != 6:
             raise ValueError("需要 6 路位置，实际收到 %d 个" % len(positions))
 
-        # ① 相机系射线（无量纲方向）
-        d_cam = pixel_to_ray_cam(u, v, self.calib.K)
+        # ① 相机系射线（无量纲方向）。K 按 1920 存，像素来自别的档位时先把 K 缩过去。
+        K = np.asarray(self.calib.K, dtype=float)
+        w0 = float(np.asarray(self.calib.image_size, dtype=float)[0]) if getattr(self.calib, "image_size", None) else 1920.0
+        if img_w and abs(float(img_w) - w0) > 0.5:
+            K = K.copy()
+            _s = float(img_w) / w0
+            K[0, :] *= _s
+            K[1, :] *= _s
+        d_cam = pixel_to_ray_cam(u, v, K)
 
         # ② 当前构型下末端位姿：用 FK 得 T_base_end（cm）
         T_base_end = self.kin.fk_positions(positions)
 
         # ③ 手眼链：T_base_cam = T_base_end · X。
-        #    X 的平移单位是 m（handeye_calib solve 存的），末端位姿是 cm，
+        #    X 的平移单位是 m（handeye_collect solve 存的），末端位姿是 cm，
         #    这里必须先把 T_base_end 的平移换成 m 再乘，否则相机位置会被放大 100 倍 ——
         #    这是本文件最容易写错的一行，故单独换算而不是全链统一 m。
         T_be_m = T_base_end.copy()
@@ -466,8 +642,8 @@ def selftest(verbose=True):
     PLANE_Z = 2.0   # 合成数据自检的桌面高度 cm，与真实抓取无关（真实高度由深度相机给）
 
     # ---- 1) 编一份"已知答案"的标定数据 ----
-    # X：与 gen_placeholder_calib.py 的**名义安装假设保持一致**（绕 Y 转 180°、t=(0,+2,+3)cm），
-    #    这样自检、占位 JSON、mock 测试三处用的是同一套假设，改一处不会互相打架。
+    # X：与占位标定的**名义安装假设保持一致**（绕 Y 转 180°、t=(0,+2,+3)cm），
+    #    这样自检与占位 JSON 用的是同一套假设，改一处不会互相打架（占位生成脚本已于 2026-11-30 删除）。
     #    🔴 2026-11-27 修正：姿态不能再用六轴零位 —— 总线臂零位是「整臂竖直、爪朝上」，
     #    这副 X 在该姿态下光轴是水平的（与桌面平行），求交无解 ⇒ 自检 2 全跳过、自检直接失败。
     #    改用「爪朝下」的抓取位（见下），相机也就朝下看桌面了。
@@ -491,9 +667,12 @@ def selftest(verbose=True):
 
     # ---- 2) 选两个「爪朝下、相机看得见桌面」的合成臂姿 ----
     # 🔴 不能用六轴零位：总线臂零位是「整臂竖直、爪朝上」，相机光轴与桌面平行，求交无解。
-    # 这里用两个抓取位（J2 前倾 / J3 后折 / J4 把爪压向桌面），位置都在 0~1000 内、不碰软限位。
-    positions_a = [460, 620, 420, 200, 494, 674]   # 抓取位 A（J1=零位）：相机近垂直朝下，交点距 J1 约 19cm
-    positions_b = [560, 620, 420, 200, 494, 674]   # 抓取位 B（J1 +100 位置单位 侧摆）
+    # 这里用两个合成抓取位（J2 620 = 大臂前倾 / J3 420 = 零位 289 再前伸 131 单位≈31° /
+    # J4 200 = 零位 677 前倾 477 单位≈114°，把爪压向桌面）。位置都在 10~990 内、不碰固件软限位。
+    # ⚠️ 这两个位姿只喂给几何自检的合成数据，不是可直接执行的实机姿态：J4 的前倾量超过手柄保守
+    #    限位（gp_teleop 的 J4 lo=425），实机真要走 200 之前，先确认夹爪不会折回撞小臂。
+    positions_a = [475, 620, 420, 200, 465, 681]   # 抓取位 A（J1=零位）：相机近垂直朝下，交点距 J1 约 19cm
+    positions_b = [575, 620, 420, 200, 465, 681]   # 抓取位 B（J1 在零位上 +100 位置单位 侧摆）
     ok_all = True
 
     for tag, positions in (("A 抓取位", positions_a), ("B 侧摆位", positions_b)):
@@ -559,7 +738,7 @@ def selftest(verbose=True):
     # 不改变几何方向，护栏根本不触发 —— 对着错误的对象测，测了等于没测。
     cases = []
     try:
-        loc.localize(320.0, 240.0, [300, 674], plane_z=PLANE_Z)
+        loc.localize(320.0, 240.0, [300, 681], plane_z=PLANE_Z)
         cases.append(("位置不足 6 路", False, "未报错"))
     except ValueError as e:
         cases.append(("位置不足 6 路", True, str(e)))
@@ -614,14 +793,16 @@ if __name__ == "__main__":
         cal = load_calib(Xp, Kp)
         kin = Kinematics(os.path.join(here, "arm_params.json"))
         loc = EyeInHandLocalizer(cal, kin)
-        positions = [460, 514, 516, 502, 494, 674]
-        out = loc.localize(320.0, 240.0, positions, plane_z=2.0)
+        # 必须用一个「真的在往下看桌面」的姿态。零位是臂全伸竖直朝天，
+        # 拿零位跑这条会报「交点落在相机背后」，那是姿态问题不是符号问题。
+        positions = [430, 624, 816, 34, 434, 669]
+        out = loc.localize(959.0, 537.0, positions, plane_z=0.0)   # 1920x1080 的画面中心
         print("数据状态：%s" % out["flag"])
-        print("示例（画面正中心像素 320,240）：x=%.2f y=%.2f z=%.2f cm，视线长 %.1f cm"
-              % (out["x"], out["y"], out["z"], out["depth"]))
+        print("示例（画面正中心像素 959,537）：x=%.2f y=%.2f cm，视线长 %.1f cm"
+              % (out["x"], out["y"], out["depth"]))
         print("手眼平移 t = %s cm" % (np.array(cal.X[:3, 3]) * 100.0).round(2).tolist())
         print("末端欧拉角 rpy = %s 度" % [round(a, 1) for a in rot_to_rpy_deg(cal.X[:3, :3])])
     else:
-        print("提示：先用 handeye_calib.py 产出这两个 JSON，或放占位文件打通链路。")
+        print("提示：这两个 JSON 由 handeye_collect.py 采集求解后写出（--write）。")
     print("=" * 56)
     print("提示：运行 `python3 handeye_geometry.py selftest` 可做合成数据自检。")
