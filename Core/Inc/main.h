@@ -77,8 +77,13 @@ void Error_Handler(void);
  *   PA10     USART1_RX   AF7
  *   PD5      USART2_TX   AF7      HC-05 蓝牙              115200 8N1
  *   PD6      USART2_RX   AF7
- *   PB10     USART3_TX   AF7      机械臂总线舵机（2026-11-26 起专用）  115200 8N1
+ *   PB10     USART3_TX   AF7      机械臂总线舵机专用（2026-11-26 起）  115200 8N1
  *   PB11     USART3_RX   AF7      经 Waveshare Bus Servo Adapter (A) 转单线总线
+ *                                  （同名相接：PB10→板TX、PB11→板RX，绝不能交叉）
+ *                                  ⚠️ 2026-11-28 一度判定「PB11 引脚损坏、RX 换 PD9」，实为误判：
+ *                                     真因是 servo_bus.c 的回包时序 bug（HAL_Delay(1) 吞包 +
+ *                                     HAL 逐字节读跟不上 115200）。修好后 PB11 / PD9 / PA1 都能收，
+ *                                     现固定用 PB11（与 PB10 相邻、接线方便），PD9 作备选。
  *   PA13     SWDIO               SWD 调试（禁止改作他用）
  *   PA14     SWCLK               SWD 调试（禁止改作他用）
  *   PH0      OSC_IN              HSE 8MHz 晶振

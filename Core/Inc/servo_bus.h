@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 #include "main.h"
-#include "usart.h"      /* huart3：本模块绑定的串口句柄（USART3 已改为舵机专用） */
+#include "usart.h"      /* huart3：本模块绑定的串口句柄（USART3 专用于舵机总线） */
 #include "cmsis_os.h"   /* osMutexId_t：总线互斥锁（防止多任务并发抢 UART） */
 #include <stdint.h>
 
@@ -38,14 +38,21 @@ extern "C" {
 
 /* 总线舵机串口（经 Waveshare Bus Servo Adapter (A) 转接，2026-11-26 定案）
  *   · 端口：USART3 —— PB10=TX / PB11=RX，AF7，115200 8N1。
- *     2026-11-26 起 USART3 从「预留第三控制源」改为机械臂总线舵机专用：
- *     原第三控制源空接（ESP32-S3 走 Wi-Fi/TCP 连鲲鹏，不占 STM32 串口），
- *     而 PB10/PB11 在排针上、接线方便；UART5(PC12/PD2)、USART6(PC6/PC7) 都不可用
- *     （前者在板载 SD 卡座 SDIO 上、后者已被编码器 C 占用）。
- *     因此本模块启用后，USART3 不再注册进 uart_protocol.c、不走中断，只做阻塞收发。
+ *     RX 用什么脚已经不重要了：2026-11-28 曾判定「PB11 引脚损坏、换 PD9」，
+ *     **事后证明是误判** —— 真因完全在软件：sb_send_nl 里那句无条件 HAL_Delay(1)
+ *     把整段回包吞进 ORE，加上 sb_recv_nl 用 HAL 逐字节读跟不上 8.68µs 的字节间隔
+ *     （详见两处函数内注释）。修好后 PB11 / PD9 / PA1 三个脚都能正常收。
+ *     现在固定 PB11，只因为和 PB10 相邻、接线方便；PD9 作备选（改回来只需换 MspInit 那两行）。
+ *   · 为什么不留在 UART4(PA0/PA1)：PA0 是板上 K_UP(WK_UP) 按键脚，
+ *     拿它当 UART4_TX，一按按键就把 TX 顶死。
+ *     UART4 那套初始化（MX_UART4_UART_Init + MspInit 分支）作为备用保留在 usart.c 里，
+ *     未在 main.c 调用、也未写进 .ioc；真要切回，把这里改成 huart4、
+ *     main.c 换成 MX_UART4_UART_Init() 即可。
  *   · 转接板拨到 A 档（UART~SERVO）：板内完成 UART↔单线总线的方向切换，
- *     主机侧用【全双工 UART】按丝印 TX/RX 同名相接（PB10→板 RX，PB11→板 TX），
+ *     主机侧用【全双工 UART】按丝印 **同名相接**（PB10(TX)→板 TX，PB11(RX)→板 RX），
  *     另接 GND 与舵机电源，**不需要 DE 方向脚**。
+ *     🔴 不能按「串口对串口要交叉」的经验接：2026-11-27 实测，交叉接
+ *        的表现是发命令完全无响应（$ARM,READ 全 ERR,6），换回同名相接立刻正常。
  *   · 旧方案里 PB1 的 DE（面向裸 RS485 收发器的预留）已删除：
  *     PB1 与本板 TFT 背光 LCD_BL 同名，留着是隐患。 */
 #define SB_UART_HANDLE          huart3
@@ -53,15 +60,25 @@ extern "C" {
 #define SB_DE_PIN               0U
 #define SB_USE_HW_HALFDUPLEX    0               /* 1=HAL 单线半双工（仅旧裸收发器方案用） */
 
-/* 六轴零位（2026-11-26 实测：全部泄力、手掰到整臂垂直桌面正前方后读回；
-   J6 取【完全闭合】674 而不是手掰当时的半开 501 —— 代码约定 θ6=0 即全闭）。
-   自洽校验：(全张 300 - 674) × 0.24° × dir(-1) = +89.76° ≈ 90° 行程。 */
-#define SB_HOME_POS_LIST        {460U, 514U, 516U, 502U, 494U, 674U}
+/* 六轴零位（2026-12-01 重标，来源：上位机 $ARM,READ 回包
+   OK,POS,475,514,289,677,465,681 —— 整臂摆到完全直立姿态后读回，以该帧为准）。
+   J1 475：正前方。
+   J2 514：大臂竖直。
+   J3 289：小臂与大臂成直线；前伸到 990 余 701 单位≈168°。
+   J4 677：夹爪与小臂成直线；前倾到 10 余 667 单位≈160°。
+   J5 465：夹爪朝前。
+   J6 681：夹爪完全闭合，SB_J6_POS_MAX 与之同值。
+   ⚠️ 零位只能用物理换齿位调整，不得用 CMD 17（$ARM,SOFF）写软件偏差：
+      实测该命令只写 RAM，硬断电后清零，且写入瞬间舵机会当场转动。
+      现全部轴偏差为 0（J5 残留一枚 -10，只影响舵机内部角度基准，不参与位置指令与回读）。
+   改这一行必须同步 kunpeng/robot/arm_params.json 的 joints.<轴>.pos_zero，否则
+   上位机算出的目标和固件认为的零位对不上。 */
+#define SB_HOME_POS_LIST        {475U, 514U, 289U, 677U, 465U, 681U}
 
-/* J6 夹爪软限位（实测）：300=完全张开，674=完全闭合。
+/* J6 夹爪软限位（实测）：300=完全张开，681=完全闭合。
    写进舵机内部的限位不做，只在驱动层钳位，方便以后换夹爪重新标。 */
 #define SB_J6_POS_MIN           300U
-#define SB_J6_POS_MAX           674U
+#define SB_J6_POS_MAX           681U
 
 /* 协议帧 */
 #define SB_HEAD0                0x55U
@@ -78,7 +95,9 @@ extern "C" {
 #define SB_CMD_MOVE_STOP           12U    /* 暂停在当前位置 */
 #define SB_CMD_ID_WRITE            13U    /* 新 ID(1B)，LEN=4 */
 #define SB_CMD_ID_READ             14U    /* 返回 ID(1B) */
-#define SB_CMD_ANGLE_OFFSET_WRITE  17U    /* 写角度偏差：1B 有符号(±125)，单位 0.24°(1 位置单位)，掉电保存；写 0 即复位 */
+#define SB_CMD_ANGLE_OFFSET_WRITE  17U    /* 写角度偏差：1B 有符号(±125)，单位 0.24°(1 位置单位)；写 0 即复位。
+                                              ⚠️ 手册标称掉电保存，但 2026-12-01 实测两次断电重启都清零，
+                                              故本工程不用它固化零位，所有轴偏差保持 0（J5 历史 -10 除外） */
 #define SB_CMD_ANGLE_OFFSET_READ   19U    /* 读角度偏差：返回 1B 有符号（2026-11-26 实测：19 才是读，18 不回包） */
 #define SB_CMD_ANGLE_LIMIT_WRITE   20U    /* min(2B)+max(2B)，LEN=7，掉电保存 */
 #define SB_CMD_ANGLE_LIMIT_READ    21U
@@ -142,6 +161,7 @@ extern "C" {
 #define SB_ERR_FAULT_LOCK      -5
 #define SB_ERR_LIMIT           -6
 #define SB_ERR_POS_RANGE       -7    /* 帧正常，但位置为负（轨道缺口/死区），已保持上一有效值 */
+#define SB_ERR_ABORT           -8    /* 被 $ARM,STOP 中断（J5 两段式的长等待被探针叫停） */
 
 /* ---------------- 温度状态机 ---------------- */
 typedef enum {
@@ -178,6 +198,7 @@ typedef struct {
     uint32_t  tick_ms;
     uint32_t  poll_ms;
     uint32_t  vin_ms;
+    uint16_t  quiet_ms;      /* 轮询静默剩量（10ms 递减）：拖动连发期间让出总线，见 SB_Quiet */
 } SB_Handle;
 
 /* ==================== API ==================== */
@@ -186,10 +207,28 @@ void SB_Init(SB_Handle *h);
 void SB_SelfTest(SB_Handle *h, uint32_t duration_ms);
 void SB_Tick10ms(SB_Handle *h);
 
+/* 轮询静默窗口：接下来 ms 毫秒内 SB_Tick10ms 不发起总线上的一轮轮询。
+   存在的理由：一轮轮询是 12~18 帧、持总线锁 25~35ms，而拖动是 60ms 一发 ——
+   恰好每 1s 有一次拖动帧被堵在后面，手感表现为「匀速拖、舵机一顿一顿」。
+   拖动的每一帧都刷新本窗口（ARM_Exec 的 JD 分支里调），松手后 ms 毫秒自动恢复。
+   只停「自动轮询」，$ARM,READ / TEMP / VIN 这些主动查询一律照旧。 */
+void SB_Quiet(SB_Handle *h, uint16_t ms);
+
 int  SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
+/* 快速单点移动：软限位钳位 + 降速折算照做，但**不做背隙补偿、不阻塞**。
+   专给拖动/滑杆这类高频跟随用 —— 背隙补偿要 HAL_Delay(ms+150)，一条就把跟手打断。 */
+int  SB_MoveFast(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
 int  SB_MoveAll(SB_Handle *h, const uint16_t pos[SB_JOINT_NUM], uint16_t time_ms);
 int  SB_MoveStop(SB_Handle *h, uint8_t joint);
 int  SB_MoveResume(SB_Handle *h, uint8_t joint);
+
+/* 把目标钳进本关节的合法行程（10~990 安全限位 + 各轴 pos_min/pos_max，J6 为 300~681）。
+   纯算术、不碰总线、不取锁，可以在临界区里调。
+   🔴 为什么对外暴露：运动命令的「回读验证」必须拿**钳位后的有效目标**去比。
+      否则下发一个超限目标（如 J6 给 800，实际钳到 681）时，舵机按限位正确停住、
+      验证却按 800 算「离目标 119 单位、且这次没动」→ 误报 ERR,7「在线但位置没动」，
+      把「限位生效」说成「堵转/命令没进总线」。 */
+uint16_t SB_ClampPos(const SB_Handle *h, uint8_t joint, uint16_t pos);
 
 int  SB_ReadPos(SB_Handle *h, uint8_t joint, uint16_t *pos);
 int  SB_ReadTemp(SB_Handle *h, uint8_t joint, uint8_t *temp);
@@ -197,6 +236,15 @@ int  SB_ReadVin(SB_Handle *h, uint8_t joint, uint16_t *vin_mv);
 int  SB_ReadID(uint8_t id_on_bus, uint8_t *real_id);
 
 int  SB_DumpRaw(SB_Handle *h, uint8_t joint);
+
+/* 原始字节嗅探（排障专用，零副作用：只发一条 POS_READ，不驱动舵机）。
+   与 SB_DumpRaw 的区别：DumpRaw 走上报钩子（$EVT 未注入时什么都看不到），
+   本函数把窗口内收到的**每个字节**原样塞进 buf 返回给调用者 ——
+   不管帧头、不管校验、不管 ID，只回答一个问题：「RX 线上到底有没有数据」。
+   返回 SB_OK = 帧确实发出去了；SB_ERR_TX = 连发都失败（那个方向才有问题）。
+   *got 为 0 就是「窗口内一个字节都没到」，对应 arm_robot 的 ERR,6 真因在 RX/回包侧。 */
+int  SB_Sniff(SB_Handle *h, uint8_t joint, uint16_t window_ms,
+              uint8_t *buf, uint8_t buf_max, uint8_t *got);
 int  SB_ScanIDs(int *ids, uint8_t max_num);
 int  SB_SetID(uint8_t old_id, uint8_t new_id);
 
@@ -218,6 +266,11 @@ uint8_t      SB_GetSpeedScale(const SB_Handle *h);
 uint8_t      SB_GetPeakTemp(const SB_Handle *h, uint8_t joint);
 int          SB_ClearFault(SB_Handle *h);
 
+/* 主动上报钩子：line **自带 '$'、不带 *CK**，一律以 "$EVT,BUS,..." / "$EVT,DBG,..." 开头（协议 v2 的第三条规则）。
+   🔴 前缀必须是 EVT：EVT 永远不会被主机当成「命令应答」，而 BUS,~/DBG,~ 这种普通 token
+   会撞进「未登记命令一律认」的宽松分支，把一条温度上报当成别人的应答。
+   🔴 钩子只能**原样写串口**；交给 proto_send_frame 会再加一个 '$' 和 *CK（"$$EVT,..."）。
+   NULL = 不上报（当前 main.c 未注入，$EVT 行不会出现）。 */
 void SB_SetReportHook(void (*fn)(const char *line));
 
 /* 注入总线互斥锁（RTOS mutex）。freertos.c 里 osMutexNew 之后调用一次：
@@ -225,6 +278,18 @@ void SB_SetReportHook(void (*fn)(const char *line));
    阻塞收发 USART3，必须串行化，否则急停帧可能撞上 HAL_BUSY 被静默丢弃。
    锁为 NULL 时退化为无锁（仅限单线程调试），正常 FreeRTOS 运行必须注入。 */
 void SB_SetBusLock(osMutexId_t lock);
+
+/* 注入「中止探针」：返回 1 表示当前运动已作废（被 $ARM,STOP 打断）。
+   查它的地方有三处，覆盖「还没发帧」和「发了一段在等」两种时相：
+     · SB_MoveAll 每颗舵机下发之前（不让六轴循环里后几轴停了又动）；
+     · SB_MovePos 第一段越过帧之前（挡住「检查完代数、还没发帧」那一段窗口）；
+     · SB_MovePos 第二段的长等待里（10ms 一片，命中就放弃反向逼近）。
+   命中统一返回 SB_ERR_ABORT（arm_robot.c 映射成 4=被中断）。
+   🔴 探针必须是纯读、不阻塞、不取锁的小函数（会被忙等循环 10ms 一次调用）。
+   NULL = 不做中止检查，行为与旧版完全一致。
+   注入之后也只在 arm 作业执行期间才可能返回 1（没有作业在跑时惰性返回 0），
+   所以 SB_MovePos/SB_MoveAll 仍可脱离 arm_robot 单独调用（例如调度器启动前的调试代码）。 */
+void SB_SetAbortProbe(uint8_t (*fn)(void));
 
 #ifdef __cplusplus
 }

@@ -68,17 +68,34 @@ const osMutexAttr_t print_mutex_attributes = {
 
 /* 总线舵机 UART3 互斥锁：ArmTask（运动/轮询）与 ProtocolTask（$ARM,STOP/RESUME/READ/TEMP/VIN）
  * 都会阻塞收发 USART3，必须串行化，否则急停帧可能撞上 HAL_BUSY 被静默丢弃。
- * 在 MX_FREERTOS_Init 里 osMutexNew 后通过 SB_SetBusLock 注入 servo_bus。 */
+ * 在 MX_FREERTOS_Init 里 osMutexNew 后通过 SB_SetBusLock 注入 servo_bus。
+ * 🔴 这里必须是「标准互斥锁」而不是递归锁：FreeRTOS 的标准 mutex（xSemaphoreCreateMutex，
+ *    configUSE_MUTEXES=1）**天生带优先级继承**。ArmTask（BelowNormal）持锁时会被 Normal 任务抢占，
+ *    而等锁的往往是 ProtocolTask（Normal，正在等 $ARM 回帧）；有继承时内核会把持锁的 ArmTask
+ *    临时抬到 ProtocolTask 的优先级，等它放锁再落回去，否则就是优先级反转：
+ *    「中优先级底盘任务把持锁的低优先级 ArmTask 挤开 → 高优先级 ProtocolTask 陪着一起等」，
+ *    表现为 $ARM,READ / $ARM,STOP 偶发慢几十毫秒。
+ *    attr_bits 的 osMutexPrioInherit 在 ST 的 CMSIS-RTOS v2 包装层是文档性标注（该层只区分
+ *    Recursive/Robust，标准 mutex 本身就继承）；这里保留它一是表达意图、二是若以后换内核包装仍正确。 */
 osMutexId_t arm_bus_lock;
 const osMutexAttr_t arm_bus_lock_attributes = {
-  .name = "armBusLock"
+  .name = "armBusLock",
+  .attr_bits = osMutexPrioInherit
 };
+
+/* 机械臂「作业完成」事件：ArmTask 收尾 Release，ProtocolTask 在 arm_wait_job 里 Acquire。
+ * 用它取代 osDelay(2) 轮询 —— 唤醒即时、等待期间真阻塞、超时由内核计。
+ * 调度器初始化后创建，再 ARM_SetJobSignal 注入 arm_robot.c。 */
+osSemaphoreId_t arm_job_sem;
 
 /* ---- 任务的句柄与属性（全在 USER CODE 内，重新生成被保留） ---- */
 osThreadId_t ProtocolTaskHandle;
 const osThreadAttr_t ProtocolTask_attributes = {
   .name = "ProtocolTask",
-  .stack_size = 512 * 4,
+  /* 768 字（3KB）而不是 512 字：臂阻塞期间的帧泵会在「外层帧的解析栈」里再走一遍
+   * proto_parse_buffer → cmd_arm → ARM_Exec（$ARM,STOP 分支），加上两层 64B 帧缓冲，
+   * 峰值比单层解析高 ~200B。留出余量，别贴着 2KB 上限跑。 */
+  .stack_size = 768 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 
@@ -102,9 +119,16 @@ const osThreadAttr_t ChassisTask_attributes = {
 /* 机械臂任务（六轴总线舵机 on USART3）：10ms 一拍，兼做「执行作业 + 温度/位置/电压轮询」。
  * 优先级刻意低于底盘任务：本任务有阻塞式舵机收发（一轮轮询 25~35ms，
  * J5 背隙补偿两段式可达 1s 以上），绝不能让 20ms 的底盘节拍给它让路。
- * 反过来，$ARM,POS/J/HOME 在协议任务里只投递作业、不碰 UART，所以底盘 500ms 心跳
- * 不会被机械臂拖停；$ARM,STOP/RESUME/READ/TEMP/VIN 虽在协议任务里短阻塞（≤约 50ms），
- * 但与 ArmTask 靠 arm_bus_lock 串行化，不会丢帧。 */
+ *
+ * 「回读验证后才回帧」的代价已经补上了，不再是缺陷：
+ *   $ARM,POS/J/HOME 会阻塞协议任务去等 ArmTask 验完（单轴约 150ms、六轴约 350ms、
+ *   带长 ms 的行程还要再加）。这段阻塞期间 arm_wait_job 每 20ms 泵一次收帧队列：
+ *     · $ARM,STOP 立刻执行（最坏 ~20ms 停），被它打断的运动命令回 ERR,4；
+ *     · 底盘 $CAR,VEL 500ms 心跳照常应答，不会攒到看门狗超时刹停；
+ *     · 其它命令回 ERR,4「正在执行上一条」（不排队、不执行）。
+ *   另一半在 uart_protocol.c：收帧从「单帧缓冲」改成深度 4 的环形队列。
+ * $ARM,STOP/RESUME/READ/TEMP/VIN 在协议任务里短阻塞（最坏约 200ms），
+ * 靠 arm_bus_lock 与 ArmTask 串行化，不会互丢帧。 */
 osThreadId_t ArmTaskHandle;
 const osThreadAttr_t ArmTask_attributes = {
   .name = "ArmTask",
@@ -151,6 +175,8 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
   /* add semaphores, ... */
+  arm_job_sem = osSemaphoreNew(1U, 0U, NULL);   /* 最大 1、初值 0：只表达「一次作业完成」 */
+  ARM_SetJobSignal(arm_job_sem);                /* 建不成就保持 NULL，arm_wait_job 自动降级短轮询 */
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */

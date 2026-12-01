@@ -38,9 +38,8 @@
 
 /* ================= 内部状态 ================= */
 #define SB_TX_TIMEOUT_MS   5U
-#define SB_RX_TIMEOUT_MS   8U
+#define SB_RX_TIMEOUT_MS   30U   /* 与 servo_check.py 的 read 超时一致；舵机应答+总线回程留足余量 */
 #define SB_FRAME_MAX       16U
-#define SB_POLL_MAX_MS     40U     /* 一轮轮询最多占用时间，超时算掉线 */
 
 static UART_HandleTypeDef *s_uart = NULL;
 static GPIO_TypeDef       *s_de_port = NULL;
@@ -48,6 +47,11 @@ static uint16_t            s_de_pin = 0U;
 static void              (*s_hook)(const char *line) = NULL;
 static uint8_t             s_scale = SB_SCALE_NORMAL;
 static osMutexId_t         s_bus_lock = NULL;   /* 总线互斥锁，见 SB_SetBusLock */
+
+/* 中止探针：由 arm_robot.c 注册（判断「当前运动是否已被 $ARM,STOP 作废」）。
+ * 只有 J5 两段式的长等待会查它；NULL 时行为与旧版完全一致（不引入回归）。
+ * 🔴 它必须是「纯读、不阻塞、不取锁」的小函数：会被 10ms 一次地从忙等循环里调用。 */
+static uint8_t           (*s_abort_probe)(void) = NULL;
 
 /* ================= 底层 ================= */
 
@@ -75,15 +79,18 @@ static uint8_t sb_chk(const uint8_t *buf, uint8_t n)
 }
 #endif
 
-/* 组帧发送：LEN = 3 + plen。整段（组帧→发送→换向余量）在总线锁内执行，
-   避免与 SB_MoveStop/轮询等在另一个任务里并发抢 UART 导致 HAL_BUSY 丢帧。 */
-static int sb_send(uint8_t id, uint8_t cmd, const uint8_t *par, uint8_t plen)
+/* 组帧发送（**不加锁**）：LEN = 3 + plen。
+ * 🔴 只有 sb_send / sb_query 在**持有总线锁**时调用它：舵机总线是半双工单总线，
+ *    「谁发谁收」，发到一半被别的任务插一帧，就会把舵机的回包冲掉。
+ * 换向余量只在有 DE 方向脚（裸 RS485 收发器）时才做 —— 接 Waveshare 转接板不需要，
+ * 而白等那 1ms 正好会把紧跟其后的舵机回包整段吞掉（见函数内注释）。 */
+static int sb_send_nl(uint8_t id, uint8_t cmd, const uint8_t *par, uint8_t plen)
 {
     uint8_t f[SB_FRAME_MAX];
     uint8_t n = 0U, i, lenv;
     HAL_StatusTypeDef st;
 
-    if (!s_uart) return SB_ERR_PARAM;
+    if (!s_uart || !s_uart->Instance) return SB_ERR_PARAM;
     if ((uint16_t)plen + 6U > SB_FRAME_MAX) return SB_ERR_PARAM;
 
     lenv = (uint8_t)(plen + 3U);
@@ -99,37 +106,79 @@ static int sb_send(uint8_t id, uint8_t cmd, const uint8_t *par, uint8_t plen)
     n++;
 #endif
 
-    if (s_bus_lock) (void)osMutexAcquire(s_bus_lock, osWaitForever);
-
     sb_de_tx();
+    /* 发之前先把 RX 侧可能残留的字节清空：上一次超时的残字节若留到这次，
+       会被当成帧头，把整帧解析带偏（表现为偶发 ERR,6、重发又好）。
+       必须循环清 —— 只读一个字节的话，残留 8 字节时还剩 7 个照样能骗过状态机；
+       guard 限次是防 RX 线被一直拉低时这里死转。 */
+    {
+        USART_TypeDef *ures = s_uart->Instance;
+        uint8_t guard = 0U;
+        while (((ures->SR & USART_SR_RXNE) != 0U) && (guard < 16U)) {
+            (void)ures->DR;
+            guard++;
+        }
+        if ((ures->SR & USART_SR_ORE) != 0U) { (void)ures->DR; }
+    }
+
     st = HAL_UART_Transmit(s_uart, f, n, SB_TX_TIMEOUT_MS);
     sb_de_rx();
-    HAL_Delay(1);                  /* 换向余量 */
 
-    if (s_bus_lock) (void)osMutexRelease(s_bus_lock);
+#if !SB_USE_HW_HALFDUPLEX
+    /* 🔴 换向余量只对裸 RS485 收发器成立（DE 由 GPIO 控制，切回接收要时间）。
+       接 Waveshare 转接板时 s_de_port = NULL，这里的 HAL_Delay(1) 纯粹是在给回包挖坑：
+       转接板 + 舵机的完整回包约 0.7~2ms 内就到齐，正好整段落进这 1ms 的无人值守窗口，
+       DR 只留得下第一个字节（0x55），其余 7 个被 ORE 溢出冲掉。
+       2026-11-28 $ARM,RAW 实测正是 n=1、内容 55 —— 只收到帧头第一个字节。 */
+    if (s_de_port) HAL_Delay(1);
+#endif
 
     return (st == HAL_OK) ? SB_OK : SB_ERR_TX;
 }
 
-/* 收响应：参数个数 = LEN - 3。整段接收状态机在总线锁内执行。 */
-static int sb_recv(uint8_t want_id, uint8_t want_cmd,
-                   uint8_t *data, uint8_t data_max, uint8_t *data_len)
+/* 单帧发送（自带锁）：移动类命令用（发完就完，不需要等回包）。 */
+static int sb_send(uint8_t id, uint8_t cmd, const uint8_t *par, uint8_t plen)
+{
+    int r;
+
+    if (s_bus_lock) (void)osMutexAcquire(s_bus_lock, osWaitForever);
+    r = sb_send_nl(id, cmd, par, plen);
+    if (s_bus_lock) (void)osMutexRelease(s_bus_lock);
+    return r;
+}
+
+/* 收响应（**不加锁**）：参数个数 = LEN - 3。整段接收状态机由调用者持锁执行（sb_query）。 */
+static int sb_recv_nl(uint8_t want_id, uint8_t want_cmd,
+                      uint8_t *data, uint8_t data_max, uint8_t *data_len)
 {
     uint8_t st = 0U;               /* 0=找帧头1 1=找帧头2 2=ID 3=LEN 4=CMD 5=DATA 6=CHK */
     uint8_t id = 0U, lenv = 0U, cmd = 0U, got = 0U, par = 0U;
     uint8_t sum = 0U, chk = 0U;
     uint32_t t0;
+    USART_TypeDef *u;
     int result = SB_ERR_RX;
 
-    if (!s_uart) return SB_ERR_PARAM;
-
-    if (s_bus_lock) (void)osMutexAcquire(s_bus_lock, osWaitForever);
+    if (!s_uart || !s_uart->Instance) return SB_ERR_PARAM;
+    u = s_uart->Instance;
 
     t0 = HAL_GetTick();
 
     while ((HAL_GetTick() - t0) < SB_RX_TIMEOUT_MS) {
         uint8_t c;
-        if (HAL_UART_Receive(s_uart, &c, 1U, 1U) != HAL_OK) continue;
+
+        /* 🔴 必须直接轮询 SR/DR，不能调 HAL_UART_Receive(s_uart,&c,1U,1U)：
+           115200 下字节间隔只有 8.68µs，而 HAL 阻塞读每收 1 个字节都要走一遍
+           __HAL_LOCK → 关 RXNEIE/PEIE/EIE → 置 BUSY_RX → 等标志 → UART_EndRxTransfer 复位
+           的完整流程，开销逼近甚至超过字节间隔；这期间后一个字节已经到达、DR 没被读走，
+           直接 ORE 溢出丢掉 —— 即使躲过换向窗口，逐字节读也会把 8 字节的帧读成 1~2 字节。
+           寄存器直读只有几条指令，能稳定跟上连续 8 字节。
+           2026-11-28 实测：HAL 版只收到 n=1（0x55），换成寄存器直读后 8 字节全收。 */
+        if ((u->SR & USART_SR_RXNE) != 0U) {
+            c = (uint8_t)u->DR;        /* 读 SR 之后再读 DR，RXNE 与 ORE 一并清掉 */
+        } else {
+            if ((u->SR & USART_SR_ORE) != 0U) { (void)u->DR; }  /* 单独 ORE 也必须读 DR 清除，否则 RXNE 永不再置位 */
+            continue;
+        }
 
         switch (st) {
         case 0U:
@@ -177,7 +226,9 @@ static int sb_recv(uint8_t want_id, uint8_t want_cmd,
         }
 #endif
             if (data_len) *data_len = got;
-            if (id == want_id && cmd == want_cmd) { result = SB_OK; }
+            /* got>0：读类命令的回包必带数据。转接板半双工总线会把本地 TX 回显到 RX，
+               回显帧与命令帧同 ID 同 CMD 但 LEN=3（无数据），必须跳过、继续等真回包。 */
+            if (id == want_id && cmd == want_cmd && got > 0U) { result = SB_OK; }
             st = 0U; id = 0U; lenv = 0U; cmd = 0U; got = 0U; par = 0U; sum = 0U;
             break;
         default:
@@ -188,18 +239,24 @@ static int sb_recv(uint8_t want_id, uint8_t want_cmd,
         if (result == SB_OK) break;
     }
 
-    if (s_bus_lock) (void)osMutexRelease(s_bus_lock);
-
     return result;
 }
 
+/* 一问一答：**整段事务只加一次锁**（组帧发送 + 等回包 + 换向都在锁内）。
+ * 🔴 以前是 sb_send() 加锁、放开、再 sb_recv() 加锁 —— 两次加锁之间有空档，
+ *    ArmTask 的轮询/别的任务刚好能挤进去发一帧，把本命令的回包顶掉。
+ *    症状就是「偶发 ERR,6，重发又好」，最容易在 $ARM,READ 六轴连读那 180ms 里撞上。 */
 static int sb_query(uint8_t id, uint8_t cmd,
                     const uint8_t *par, uint8_t plen,
                     uint8_t *data, uint8_t data_max, uint8_t *data_len)
 {
-    int r = sb_send(id, cmd, par, plen);
-    if (r != SB_OK) return r;
-    return sb_recv(id, cmd, data, data_max, data_len);
+    int r;
+
+    if (s_bus_lock) (void)osMutexAcquire(s_bus_lock, osWaitForever);
+    r = sb_send_nl(id, cmd, par, plen);
+    if (r == SB_OK) r = sb_recv_nl(id, cmd, data, data_max, data_len);
+    if (s_bus_lock) (void)osMutexRelease(s_bus_lock);
+    return r;
 }
 
 /* ---- 位置解析与有效性（无机械限位机种的死区防护） ---- */
@@ -233,7 +290,7 @@ static void sb_report(const SB_Handle *h)
     char buf[96];
     if (!s_hook) return;
     (void)snprintf(buf, sizeof(buf),
-                   "$BUS,ST=%u,T=%u,%u,%u,%u,%u,%u,V=%u",
+                   "$EVT,BUS,ST=%u,T=%u,%u,%u,%u,%u,%u,V=%u",
                    (unsigned)h->st,
                    (unsigned)h->j[0].temp, (unsigned)h->j[1].temp,
                    (unsigned)h->j[2].temp, (unsigned)h->j[3].temp,
@@ -334,6 +391,15 @@ static void sb_temp_fsm(SB_Handle *h)
 
 /* ================= 对外 ================= */
 
+/* 主动上报钩子：传进来的行**自带 '$'、且不带 *CK**，一律以 "$EVT,BUS,..." / "$EVT,DBG,..." 开头。
+ * 🔴 为什么强制 EVT 前缀：协议 v2 规定「链路上的行只有三类 —— OK...（成功应答）、
+ *    ERR,<code>,<回显>（失败应答）、EVT,...（主动上报）」。上报若是 BUS,~/DBG,~ 这种
+ *    普通 token，主机的宽松匹配（未登记命令一律认）就会把一条温度上报当成自己命令的应答。
+ *    加 EVT 前缀后，任何主机都能一眼判定「这不是应答、不许认领」。
+ * 🔴 钩子的写法要求：**原样写串口**（HAL_UART_Transmit 到 proto 注册的口，或走独立的打印通道）。
+ *    绝不能把这条线交给 proto_send_frame —— 那会给它再加一个 '$' 和 *CK，变成 "$$EVT,..."，
+ *    主机的 '$' 重同步会把前半截切出来，行就废了。本工程默认不注册钩子（s_hook==NULL
+ *    时上报直接返回），所以现在链路上不会出现 EVT 行；要接温度遥测时按上面两条写。 */
 void SB_SetReportHook(void (*fn)(const char *line))
 {
     s_hook = fn;
@@ -342,6 +408,11 @@ void SB_SetReportHook(void (*fn)(const char *line))
 void SB_SetBusLock(osMutexId_t lock)
 {
     s_bus_lock = lock;
+}
+
+void SB_SetAbortProbe(uint8_t (*fn)(void))
+{
+    s_abort_probe = fn;   /* 纯函数指针赋值，调度器启动前调用也安全 */
 }
 
 void SB_Init(SB_Handle *h)
@@ -367,7 +438,7 @@ void SB_Init(SB_Handle *h)
         h->j[i].bl_en = 0U;
         h->j[i].bl_dir = 1;
     }
-    /* J6 夹爪：300=全张 / 674=全闭（实测软限位），盖掉上面的通用 10~990 */
+    /* J6 夹爪：300=全张 / 681=全闭（2026-12-01 换齿位后实测软限位），盖掉上面的通用 10~990 */
     h->j[5].pos_min = SB_J6_POS_MIN;
     h->j[5].pos_max = SB_J6_POS_MAX;
 
@@ -426,6 +497,23 @@ int SB_ReadID(uint8_t id_on_bus, uint8_t *real_id)
     return SB_OK;
 }
 
+/* 目标钳位（唯一实现）：安全软限位 10~990 优先，再按各轴 pos_min/pos_max（J6=300~681）。
+   sb_move_raw / SB_MovePos / SB_ClampPos 都走这里，避免三份钳位逻辑各写一遍后跑偏。 */
+static uint16_t sb_clamp(const SB_Joint *j, uint16_t pos)
+{
+    if (pos < SB_POS_SAFE_MIN) pos = SB_POS_SAFE_MIN;
+    if (pos > SB_POS_SAFE_MAX) pos = SB_POS_SAFE_MAX;
+    if (pos < j->pos_min) pos = j->pos_min;
+    if (pos > j->pos_max) pos = j->pos_max;
+    return pos;
+}
+
+uint16_t SB_ClampPos(const SB_Handle *h, uint8_t joint, uint16_t pos)
+{
+    if (!h || joint >= SB_JOINT_NUM) return pos;
+    return sb_clamp(&h->j[joint], pos);
+}
+
 /* 原始单点移动（不含背隙补偿）：软限位钳位 + 降速折算 + 发送 */
 static int sb_move_raw(SB_Joint *j, uint16_t pos, uint16_t time_ms)
 {
@@ -434,10 +522,7 @@ static int sb_move_raw(SB_Joint *j, uint16_t pos, uint16_t time_ms)
     int r;
 
     /* 安全软限位优先：绝不主动开进电位器死区（0 以下即缺口） */
-    if (pos < SB_POS_SAFE_MIN) pos = SB_POS_SAFE_MIN;
-    if (pos > SB_POS_SAFE_MAX) pos = SB_POS_SAFE_MAX;
-    if (pos < j->pos_min) pos = j->pos_min;
-    if (pos > j->pos_max) pos = j->pos_max;
+    pos = sb_clamp(j, pos);
 
     t = sb_scale_time(time_ms);
     if (t == 0xFFFFU) return SB_ERR_FAULT_LOCK;
@@ -465,11 +550,13 @@ int SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms)
     if (h->fault)                    return SB_ERR_FAULT_LOCK;
     j = &h->j[joint];
 
+    /* 🔴 下发前先问一次中止探针：$ARM,STOP 可能正好落在「arm_run_job 检查代数之后、
+       真正发帧之前」这一小段窗口里。这里挡住，就一帧都不发 —— 否则第一段越过帧照样会
+       把已经停住的舵机再推一次（停了又动）。探针为 NULL（未注入）时行为完全不变。 */
+    if (s_abort_probe != NULL && s_abort_probe() != 0U) return SB_ERR_ABORT;
+
     /* 先钳位目标，保证 overshoot 计算基于合法值（防 uint16 回绕） */
-    if (pos < SB_POS_SAFE_MIN) pos = SB_POS_SAFE_MIN;
-    if (pos > SB_POS_SAFE_MAX) pos = SB_POS_SAFE_MAX;
-    if (pos < j->pos_min) pos = j->pos_min;
-    if (pos > j->pos_max) pos = j->pos_max;
+    pos = sb_clamp(j, pos);
 
     /* 单侧逼近背隙补偿：先越过目标、再反向逼近。
      * 越过量必须 > 背隙（J5 实测 15 单位），否则反向时齿轮翻不到另一侧齿面。 */
@@ -484,11 +571,51 @@ int SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms)
         }
         r = sb_move_raw(j, over, time_ms);
         if (r != SB_OK) return r;
-        HAL_Delay(time_ms + SB_BL_SETTLE_MS);        /* 等越过点到位 */
+        /* 等越过点到位。这里刻意用 HAL_Delay 而不是 osDelay：
+         *   · 驱动层不依赖调度器 —— SB_MovePos 可能在调度器启动前被调试代码调用，
+         *     那时 osDelay 会落到 osKernelGetState 的断言上直接停板；
+         *   · 此刻**不持总线锁**（sb_move_raw 自己收发完就放锁了），
+         *     所以协议任务的 $ARM,STOP/READ 期间照样能拿到 USART3；
+         *   · 高优先级任务仍能抢占忙等的 ArmTask（tick 由 TIM6 正常走）。
+         * 代价只是 Idle 任务这段时间不跑；本工程无 IWDG、无 Idle hook，无实际影响。
+         * 业务层的等待（arm_robot.c）一律用 osDelay。
+         * 🔴 等待时长必须用折算后的 t_wait，不能直接用 time_ms：过温降速（s_scale<100）时
+         *    舵机实际按 time_ms*100/s_scale 分配的时间走完这段，用原始 time_ms 会等不够、
+         *    提前发反向逼近帧，J5 会在两帧之间来回蹭、最后不到位。 */
+        {
+            uint16_t t_wait = sb_scale_time(time_ms);
+            uint32_t waited_ms = 0U;
+            uint32_t total;
+
+            /* 0xFFFF 表示已锁停（sb_move_raw 里已拦过，这里再判是为了不让它变成 65s 死等） */
+            if (t_wait == 0xFFFFU) return SB_ERR_FAULT_LOCK;
+            total = (uint32_t)t_wait + SB_BL_SETTLE_MS;
+
+            /* 🔴 切成 10ms 一片，每片查一次中止探针（$ARM,STOP 会让代数变化）。
+             * 为什么必须切片：这段时间 ArmTask 是忙等的，若 STOP 已经到、它却等满了
+             * 才发第二段，反向逼近帧会把已经停住的 J5 再推一次 —— 典型的「停了又动」。
+             * 命中探针就放弃第二段，返回 SB_ERR_ABORT（映射成 4=被中断，不是故障）。 */
+            while (waited_ms < total)
+            {
+                uint32_t step = ((total - waited_ms) > 10U) ? 10U : (total - waited_ms);
+                HAL_Delay(step);
+                waited_ms += step;
+                if (s_abort_probe != NULL && s_abort_probe() != 0U) return SB_ERR_ABORT;
+            }
+        }
         return sb_move_raw(j, pos, SB_BL_FINAL_MS);  /* 反向慢速逼近目标 */
     }
 
     return sb_move_raw(j, pos, time_ms);
+}
+
+int SB_MoveFast(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms)
+{
+    if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
+    if (h->fault)                    return SB_ERR_FAULT_LOCK;
+    /* 钳位/降速折算都在 sb_move_raw 里；这里刻意不走背隙补偿：
+     * 补偿要 HAL_Delay(ms+150) 等越过点到位，拖动 60ms 一发时会把跟手彻底打断。 */
+    return sb_move_raw(&h->j[joint], pos, time_ms);
 }
 
 int SB_MoveAll(SB_Handle *h, const uint16_t pos[SB_JOINT_NUM], uint16_t time_ms)
@@ -500,8 +627,13 @@ int SB_MoveAll(SB_Handle *h, const uint16_t pos[SB_JOINT_NUM], uint16_t time_ms)
 
     /* 半双工总线，逐颗下发；同一 time_ms 让它们尽量同步起停。
      * 不做单侧逼近补偿：补偿是阻塞两段式，插在循环里会破坏多轴同步；
-     * J5 要精确到位时单独调 SB_MovePos。 */
+     * J5 要精确到位时单独调 SB_MovePos。
+     * 🔴 每颗之前查一次中止探针：$ARM,STOP 落下后，**剩下的轴一帧都不该再收到移动命令**
+     *    （否则六轴循环里后几轴会「停了又动」）。命中就返回 SB_ERR_ABORT，
+     *    由 arm_robot.c 映射成 ERR,4（被中断），已发出的那几轴由 STOP 的停帧负责停住。
+     *    探针为 NULL（未注入）时行为完全不变。 */
     for (i = 0U; i < SB_JOINT_NUM; i++) {
+        if (s_abort_probe != NULL && s_abort_probe() != 0U) return SB_ERR_ABORT;
         r = sb_move_raw(&h->j[i], pos[i], time_ms);
         if (r != SB_OK) return r;
     }
@@ -521,12 +653,28 @@ int SB_MoveResume(SB_Handle *h, uint8_t joint)
     return sb_send(h->j[joint].id, SB_CMD_MOVE_START, NULL, 0U);
 }
 
+void SB_Quiet(SB_Handle *h, uint16_t ms)
+{
+    if (!h) return;
+    h->quiet_ms = ms;
+}
+
 void SB_Tick10ms(SB_Handle *h)
 {
     uint8_t read_vin;
 
     if (!h) return;
     h->tick_ms += 10U;
+
+    /* 拖动静默窗口：这段时间不发起自动轮询，把总线整段让给 $ARM,JD 连发。
+       一轮轮询 12~18 帧、持锁 25~35ms，而拖动是 60ms 一发 —— 每 1 秒就有一次拖动帧
+       被堵在锁后面，舵机在时间轴上收到的新目标一疏一密，肉眼就是「匀速拖、一顿一顿」。
+       静默只掐掉自动轮询；$ARM,READ/TEMP/VIN 是协议任务主动查询，不受影响。
+       注意 tick_ms 照常累加：高温冷却计时与恢复后的周期判断都靠它连续走。 */
+    if (h->quiet_ms > 0U) {
+        h->quiet_ms = (h->quiet_ms > 10U) ? (uint16_t)(h->quiet_ms - 10U) : 0U;
+        return;
+    }
 
     if ((h->tick_ms - h->poll_ms) >= SB_POLL_PERIOD_MS) {
         h->poll_ms = h->tick_ms;
@@ -609,7 +757,7 @@ void SB_SelfTest(SB_Handle *h, uint32_t duration_ms)
     if (s_hook) {
         char buf[96];
         (void)snprintf(buf, sizeof(buf),
-                       "$BUS,BOOT,base=%u,%u,%u,%u,%u,%u,peak=%u,%u,%u,%u,%u,%u",
+                       "$EVT,BUS,BOOT,base=%u,%u,%u,%u,%u,%u,peak=%u,%u,%u,%u,%u,%u",
                        (unsigned)h->j[0].base_temp, (unsigned)h->j[1].base_temp,
                        (unsigned)h->j[2].base_temp, (unsigned)h->j[3].base_temp,
                        (unsigned)h->j[4].base_temp, (unsigned)h->j[5].base_temp,
@@ -705,6 +853,44 @@ int SB_WriteVinLimit(uint8_t id, uint16_t min_mv, uint16_t max_mv)
     return sb_send(id, SB_CMD_VIN_LIMIT_WRITE, par, 4U);
 }
 
+int SB_Sniff(SB_Handle *h, uint8_t joint, uint16_t window_ms,
+             uint8_t *buf, uint8_t buf_max, uint8_t *got)
+{
+    uint8_t id;
+    uint32_t t0;
+    USART_TypeDef *u;
+    int r;
+
+    if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
+    if (!buf || !got || buf_max == 0U) return SB_ERR_PARAM;
+    if (!s_uart || !s_uart->Instance) return SB_ERR_PARAM;   /* 串口还没初始化就直接读寄存器 = 空指针 */
+    id = h->j[joint].id;
+    *got = 0U;
+
+    /* 整段事务持锁：发帧和收字节必须在同一个窗口里，中间被 ArmTask 的轮询插一帧，
+       收到的就成了别人的回包/回显，结论就假了。 */
+    if (s_bus_lock) (void)osMutexAcquire(s_bus_lock, osWaitForever);
+    r = sb_send_nl(id, SB_CMD_POS_READ, NULL, 0U);   /* 发 CMD28 触发这一轴回包 */
+    if (r == SB_OK) {
+        u = s_uart->Instance;
+        t0 = HAL_GetTick();
+        while ((HAL_GetTick() - t0) < window_ms && *got < buf_max) {
+            /* 🔴 这里刻意不走 sb_recv_nl 的帧状态机：不过滤帧头、不校验 CHK、不比对 ID。
+               目的只有一个 —— 把 RX 引脚上真实出现的字节，一个不落地搬到上层。
+               「有没有字节」和「字节对不对」是两个不同的问题，ERR,6 把它们混成了一个。
+               同样必须寄存器直读（理由见 sb_recv_nl）：用 HAL 逐字节读本身就丢字节，
+               拿它当探针会把「探针太慢」误判成「线上没数据」。 */
+            if ((u->SR & USART_SR_RXNE) != 0U) {
+                buf[(*got)++] = (uint8_t)u->DR;
+            } else if ((u->SR & USART_SR_ORE) != 0U) {
+                (void)u->DR;
+            }
+        }
+    }
+    if (s_bus_lock) (void)osMutexRelease(s_bus_lock);
+    return r;
+}
+
 int SB_DumpRaw(SB_Handle *h, uint8_t joint)
 {
     uint8_t id, d[4], len = 0U;
@@ -713,22 +899,29 @@ int SB_DumpRaw(SB_Handle *h, uint8_t joint)
     int n;
 
     if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
+    if (!s_uart || !s_uart->Instance) return SB_ERR_PARAM;   /* 串口没初始化就进寄存器轮询 = 空指针 */
     id = h->j[joint].id;
 
     n = sb_send(id, SB_CMD_POS_READ, NULL, 0U);
     if (s_hook) {
-        (void)snprintf(line, sizeof(line), "$DBG,TX id=%u cmd=%u,%d", (unsigned)id,
+        (void)snprintf(line, sizeof(line), "$EVT,DBG,TX id=%u cmd=%u,%d", (unsigned)id,
                        (unsigned)SB_CMD_POS_READ, n);
         s_hook(line);
     }
 
-    /* 20ms 内把收到的每个字节按十六进制打出来，对照手册逐字节比 */
+    /* 20ms 内把收到的每个字节按十六进制打出来，对照手册逐字节比。
+       同样寄存器直读：HAL 逐字节读本身就跟不上 115200，会把「读得慢」当成「线上没字节」。 */
     t0 = HAL_GetTick();
     while ((HAL_GetTick() - t0) < 20U) {
-        uint8_t c;
-        if (HAL_UART_Receive(s_uart, &c, 1U, 1U) == HAL_OK && s_hook) {
-            (void)snprintf(line, sizeof(line), "$DBG,RX 0x%02X", (unsigned)c);
-            s_hook(line);
+        USART_TypeDef *u = s_uart->Instance;
+        if ((u->SR & USART_SR_RXNE) != 0U) {
+            uint8_t c = (uint8_t)u->DR;
+            if (s_hook) {
+                (void)snprintf(line, sizeof(line), "$EVT,DBG,RX 0x%02X", (unsigned)c);
+                s_hook(line);
+            }
+        } else if ((u->SR & USART_SR_ORE) != 0U) {
+            (void)u->DR;
         }
     }
 
@@ -736,7 +929,7 @@ int SB_DumpRaw(SB_Handle *h, uint8_t joint)
     if (sb_query(id, SB_CMD_POS_READ, NULL, 0U, d, sizeof(d), &len) == SB_OK) {
         int16_t p = (len >= 2U) ? sb_parse_pos16(d) : 0;
         if (s_hook) {
-            (void)snprintf(line, sizeof(line), "$DBG,OK id=%u n=%u pos=%d%s",
+            (void)snprintf(line, sizeof(line), "$EVT,DBG,OK id=%u n=%u pos=%d%s",
                            (unsigned)id, (unsigned)len, (int)p,
                            sb_pos_valid(p) ? "" : " (DEADZONE)");
             s_hook(line);

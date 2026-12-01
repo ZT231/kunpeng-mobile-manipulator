@@ -83,19 +83,31 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
-  MX_USART3_UART_Init();          /* PB10/PB11：机械臂总线舵机专用（由 ARM_Init 绑定） */
+  MX_USART3_UART_Init();          /* PB10=TX / PB11=RX：机械臂总线舵机专用（由 ARM_Init 绑定） */
   /* USER CODE BEGIN 2 */
   /* UART 指令协议：只注册两路控制源（USART1=PC/OrangePi，USART2=蓝牙）。
-   * USART3 已从第三控制源改为总线舵机专用，不再进协议栈。 */
+   * USART3 是总线舵机专用，不再进协议栈。 */
   UartProto_Init(&huart1);
   BT_Init(&huart2);
 
-  /* 机械臂控制层：绑定 huart3、装载六轴零位（不在此处动舵机，动作由 ArmTask 执行） */
+  /* 机械臂控制层：绑定 huart3、装载六轴零位（不在此处动舵机，动作由 ArmTask 执行）。
+   * ⚠ 这里在 osKernelInitialize() **之前**，ARM_Init 内部只能做「不依赖 RTOS 内核」的事：
+   *    信号量/互斥量的创建留在 MX_FREERTOS_Init（调度器初始化后）里做。 */
   ARM_Init();
 
+  /* 臂阻塞期间的帧泵：接上 uart_protocol.c 的 UartProto_PumpDuringArm。
+   * 只注册函数指针，不建内核对象，放在调度器启动前是安全的。
+   * 没有它：臂动作（长行程可达数秒）期间到达的 $ARM,STOP 与底盘 $CAR,VEL 心跳
+   * 只能堆在接收队列里等本次回帧后才处理 —— 急停等于没有、底盘看门狗会刹停。 */
+  ARM_SetPumpHook(UartProto_PumpDuringArm);
+
+  /* 上电 banner（纯文本，不带 '$'，上位机会当噪声丢掉，只给串口助手看）。
+   * 写清 v2 的三件事：帧怎么写、回帧长什么样、命令在哪查 —— 免得别人接手时靠猜。 */
   printf("Chassis ready. (2xTB6612 + 4xJGB37-520 + 80mm mecanum)\r\n");
-  printf("Protocol: $CMD*ck\\r\\n (PING/LOG/CAR:VEL/STOP/ODOM/RESET/RAW/WHEEL/ENC/GAIN/CLRFAULT)\r\n");
-  printf("Arm:      $ARM,POS/J/HOME/STOP/RESUME/READ/TEMP/VIN/CLRFAULT*ck  (bus servo on USART3)\r\n");
+  printf("Frame: $CMD*ck  or  $CMD + CRLF (no-CK mode, CK optional)\r\n");
+  printf("Reply: $OK[,data]    $ERR,<code>,<your cmd>    $EVT,...(report, never a reply)\r\n");
+  printf("Cmd:  PING/LOG/PROTO:NC|VER/CAR:VEL|STOP|ODOM|RESET|RAW|WHEEL|ENC|GAIN|CLRFAULT\r\n");
+  printf("Arm:  $ARM,POS|J|JD|HOME|STOP|RESUME|READ|TEMP|VIN|RAW|CLRFAULT  (bus servo on USART3)\r\n");
 
   /* 注：此后交由 FreeRTOS 调度器接管。
    * 底盘任务 / 协议任务 / 打印任务 见 freertos.c。 */
