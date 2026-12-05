@@ -11,7 +11,11 @@
 
 用法
 ----
-  python3 -u analyze_stations.py --samples handeye_samples.合并15站-20261205.json
+  python3 -u analyze_stations.py --samples handeye_samples.15站-5次平均-20261205.json
+
+🔴 默认 samples 指向真实存在的 15 站数据（15 站剔除 --drop 的 4 站 = 11 站定稿）。
+   原来写死 handeye_samples.合并15站-20261205.json，该文件磁盘上并不存在，
+   不带参数跑会直接 FileNotFoundError（2026-12-05 静态复查发现并改）。
 """
 
 import argparse
@@ -40,7 +44,7 @@ def orth_X(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--samples", default="handeye_samples.合并15站-20261205.json")
+    ap.add_argument("--samples", default="handeye_samples.15站-5次平均-20261205.json")
     ap.add_argument("--x", default="handeye_X.json")
     ap.add_argument("--drop", default="2,6,7,8",
                     help="被剔除的站（1 基），默认 2/6/7/8；传空串表示不剔除")
