@@ -67,9 +67,10 @@ import vlm_decider as vd                # noqa: E402  语义决策（../llm/扁�
 # 一、常量：全部写死，避免"差一个默认值就抓偏"的隐性行为
 # ---------------------------------------------------------------------------
 
-# 工作台坐标系：原点在 J1 底座中心的地面投影，x 向前、y 向左、z 向上，单位 cm。
-# 🔴 桌面就是 z=0 平面（arm_params.json 的 shoulder_height=9.2 是 J2 轴高）。
-TABLE_PLANE_Z = 0.0
+# 工作台坐标系：原点在 J1 底座中心的**安装面**投影，x 向前、y 向左、z 向上，单位 cm。
+# 🔴 桌面不是 z=0（2026-12-04 装车后：桌面 → 安装面 = 119.5mm ⇒ 桌面 z = −11.95）。
+#    旧注释「桌面就是 z=0、shoulder_height=9.2」是装车前口径，已作废。
+TABLE_PLANE_Z = -11.95
 
 # 判定「臂已静止」的位置容差。8 位置单位 = 软件步长 25 位置单位 的三分之一，
 # 比舵机死区（5 位置单位）略宽 —— 用它区分「还在斜坡上走」和「已经站住」。
@@ -204,11 +205,13 @@ def bottom_corners(bbox, inset_px=1.0):
     为什么要底边而不是框中心 —— 这是整个文件最关键的一处取舍：
 
     大白话：单目相机只看到"一条视线"，不知道物体离你多远。唯一能白捡的
-            约束是「物体放在桌面上」—— 那么物体与桌面的接触点在 z=0 平面上。
+            约束是「物体放在桌面上」—— 那么物体与桌面的接触点在桌面平面上。
             bbox 的**底边**差不多就是这条接触线，框中心却在物体半腰的空中。
     规范定义：单目成像 P = K·[R|t]·X 丢掉深度，是一条射线；给它补一个平面约束
-             （z = 0）才有唯一交点。用框中心去和 z=0 求交，等于把"物体半腰"
+             （z = plane_z）才有唯一交点。用框中心去和桌面求交，等于把"物体半腰"
              硬按到桌面上，会产生 tan(俯角)×高度 的系统偏差。
+    🔴 桌面不是 z=0：装车后 z = TABLE_PLANE_Z = −11.95cm（见文件头常量）。
+       旧注释把平面写死 z=0 是装车前口径，已作废；这里一律说「桌面平面」。
 
     为什么取"两个角点"而不是"底边中点"：圆柱/方盒的底边两端正好是底面轮廓的
     左右切点，两点反投影后取中点 = 底面中心（抖动还能互相抵消）。只取中点的话，
@@ -292,7 +295,8 @@ def wait_still(api_base, tol=STILL_TOL_US, tries=STILL_TRIES, gap=STILL_GAP_S):
 def localize_pixel(api_base, u, v, positions, plane_z=TABLE_PLANE_Z, timeout=8.0):
     """一个像素 + 当前位置 → 工作台坐标。走后端 /api/ik/eye/solve。
 
-    大白话：把像素当成"从相机的眼睛射出去的一条线"，问它"打到桌面（z=0）上哪一点"。
+    大白话：把像素当成"从相机的眼睛射出去的一条线"，问它"打到桌面平面上哪一点"。
+            （桌面平面 z = plane_z = TABLE_PLANE_Z = −11.95cm，不是 z=0。）
     规范定义：d_cam = K⁻¹·[u,v,1]ᵀ；转到基座系 d_base = R_bc·d_cam；
              求 λ 使 (O_base + λ·d_base)_z = plane_z，交点即该像素对应的桌面点。
     🔴 为什么不在本文件里自己算：这套几何已经在 handeye_geometry.py 里
@@ -472,24 +476,29 @@ def render_candidates(cands):
 # ---------------------------------------------------------------------------
 # 九、动作计划：定位结果 → 4 步抓取（+ 可选 4 步放置）
 # ---------------------------------------------------------------------------
-def build_plan(x, y, grab_z, hover, place_xy=None, tilt=0.0):
+def build_plan(x, y, grab_z, hover, place_xy=None, tilt=0.0, place_z=None):
     """生成动作计划，返回 (plan, notes)。notes 是给人看的提示，不影响执行。
 
     🔴 tilt 必须传「定位那一刻反算出来的真实前倾角」（`locate_object()` 返回的
     `tilt` 字段）。漏传会用 0，solve() 里 r_w = r − L3·sin(tilt) 就少扣约 11cm，
     远处目标被误判「超出可达范围」——这是 11-16 实际踩到的坑。
+
+    place_z 单独给的理由：叠放时抓取高度和放置高度不是同一个数。
+    抓红块要爪尖离桌面 ~1cm，放到蓝块顶上却必须 ≥ 蓝块高度(1.9cm)+余量，
+    沿用 grab_z 会把红块连爪一起压进蓝块。
     """
     notes = []
     plan = ap.plan_pick(x, y, z=grab_z, hover=hover, tilt=tilt)
 
     if place_xy is not None:
         px, py = place_xy
-        place = ap.plan_place(px, py, z=grab_z, hover=hover, tilt=tilt)
+        pz = grab_z if place_z is None else place_z
+        place = ap.plan_place(px, py, z=pz, hover=hover, tilt=tilt)
         plan.steps.extend(place.steps)
         plan.warnings.extend(place.warnings)
-        notes.append("放置点 (%.1f, %.1f) cm：这是**人工给定值**，不是视觉找出来的"
+        notes.append("放置点 (%.1f, %.1f, %.1f) cm：这是**人工给定值**，不是视觉找出来的"
                      "（COCO 里没有 box 类，盒子只能人工摆好后量一次坐标）"
-                     % (px, py))
+                     % (px, py, pz))
     return plan, notes
 
 
@@ -608,7 +617,8 @@ def run(args):
         # 🔴 tilt 用定位阶段反算出来的真实值，不能漏（漏了就等于用 0）
         plan, notes = build_plan(loc["x"], loc["y"], args.grab_z, args.hover,
                                  place_xy,
-                                 tilt=loc.get("tilt", 0.0))
+                                 tilt=loc.get("tilt", 0.0),
+                                 place_z=args.place_z)
     except ValueError as e:
         # 🔴 逆解抛的是 ValueError（"目标点超出机械臂可达范围"），不是 Rejected。
         #    这里必须接住并翻译成人话 —— 否则用户看到的是一段 Python traceback，
@@ -715,7 +725,10 @@ def self_test():
         assert abs(loc["x"] - 13.0) < 1e-9, loc
         assert abs(loc["y"] - 20.0) < 1e-9, loc
         assert abs(loc["span_cm"] - 6.0) < 1e-9, loc
-        assert loc["z"] == 0.0, loc
+        # 🔴 桌面已由 z=0 改为 TABLE_PLANE_Z=-11.95（2026-12-04 装车）。
+        #    locate_object 的 z 直接取 plane_z 入参，默认就是 TABLE_PLANE_Z；
+        #    原来断言写死 0.0 ⇒ --self-test 恒挂。跟着唯一常量走，别再写死。
+        assert abs(loc["z"] - TABLE_PLANE_Z) < 1e-9, loc
         assert len(calls) == 2, calls
 
         # 宽度离谱（两角相距 50cm）⇒ 必须拒绝
@@ -790,10 +803,15 @@ def build_parser():
 
     g3 = p.add_argument_group("几何与动作")
     g3.add_argument("--grab-z", type=float, default=2.0,
-                    help="抓取高度 cm（夹爪尖离桌面，深度相机给）")
+                    help="抓取高度 cm。两种口径都收：>桌面+6 按「离桌面多少」解释（默认 2.0），"
+                         "否则按基座系绝对高度（z=0=安装面，桌面 −11.95）")
     g3.add_argument("--hover", type=float, default=4.0, help="接近点比抓取点高多少 cm")
     g3.add_argument("--place-x", type=float, default=None, help="放置点 x cm（人工给定）")
     g3.add_argument("--place-y", type=float, default=None, help="放置点 y cm（人工给定）")
+    g3.add_argument("--place-z", type=float, default=None,
+                    help="放置高度 cm（口径同 --grab-z）。不给就沿用 --grab-z。"
+                         "叠放在另一个方块上时必须给：蓝块 19mm 高 ⇒ 给 3.5~4.0（离桌面），"
+                         "否则爪尖降到桌面高度、直接把红块压进蓝块里")
 
     g4 = p.add_argument_group("安全闸")
     g4.add_argument("--person-iou", type=float, default=PERSON_IOU_LIMIT,
@@ -808,8 +826,9 @@ def build_parser():
                     help="计划里有软限位裁剪也照发（默认拒绝）")
     g5.add_argument("--save-frame", default="", help="把决策用的那一帧存成 jpg")
     g5.add_argument("--dynamic-grip", action="store_true",
-                    help="合爪改用电压判据（grip_until_contact）当场决定夹持位置，"
-                         "不再用写死的全闭 681。需要 $ARM,VIN 电压堵转阈值已标定")
+                    help="合爪改用位置堵转判据（grip_until_stall）当场决定夹持位置，"
+                         "不再用写死的全闭 681。不需要负载传感器：指令-实测滞后变大"
+                         "且实测不再前进即判顶住，再把指令收到「实测+10」保持夹持力")
     g5.add_argument("--keep-proxy", action="store_true",
                     help="保留系统代理（默认强制直连；只有调云端 VLM 时才需要）")
     return p
@@ -817,6 +836,23 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+
+    # 🔴 --grab-z / --place-z 的口径统一（2026-12-06 静态复查发现）：
+    #    `plan_pick(z=...)` 要的是**基座系绝对高度**（z=0 = 安装面），
+    #    但这两个参数的 help 一直写「夹爪尖离桌面」，默认值也按"离桌 2cm"给了 2.0。
+    #    装车后桌面在 −11.95，直接拿 2.0 当绝对高度 = 停在桌面上方 14cm，
+    #    抓空之后照样合爪、抬臂、返回成功 —— 最坏的一种"静默错误"。
+    #    这里保留旧口径的写法（> 桌面 +6cm 就认为是"离桌面多少"），显式换算并打印。
+    if args.grab_z > TABLE_PLANE_Z + 6.0:
+        _old = args.grab_z
+        args.grab_z = TABLE_PLANE_Z + _old
+        print("⚠ --grab-z %.2f 按旧口径「离桌面」解释 → 绝对高度 %.2f cm"
+              "（桌面 %.2f）" % (_old, args.grab_z, TABLE_PLANE_Z))
+    if args.place_z is not None and args.place_z > TABLE_PLANE_Z + 6.0:
+        _old = args.place_z
+        args.place_z = TABLE_PLANE_Z + _old
+        print("⚠ --place-z %.2f 按旧口径「离桌面」解释 → 绝对高度 %.2f cm"
+              % (_old, args.place_z))
 
     if args.self_test:
         return self_test()

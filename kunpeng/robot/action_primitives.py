@@ -56,12 +56,13 @@ BASE_URL = "http://127.0.0.1:5000"
 JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6")
 
 # 🔴 总线舵机软限位（位置 0~1000）。J6 实测 300~681；
-#    J1~J5 暂用驱动安全限位 10~990 占位，装机标定后按机械行程收紧，并同步 servo_bus.h 与 web_control.py 的 POS_RANGES。
+#    J4 因支架结构下限 100（<90 堵转）；J3 上限 940（2026-12-04 前伸堵转实测）；J1/J2/J5 暂用驱动安全限位 10~990 占位，
+#    装机标定后按机械行程收紧，并同步 servo_bus.h 与 web_control.py 的 POS_RANGES。
 SAFE_LIMITS = (
     (10, 990),   # J1 基座回转（待标定）
     (10, 990),   # J2 大臂（待标定）
-    (10, 990),   # J3 小臂（待标定）
-    (10, 990),   # J4 腕俯仰（待标定）
+    (10, 940),   # J3 小臂（上限 940：2026-12-04 前伸堵转实测）
+    (100, 990),  # J4 腕俯仰（结构下限 100，<90 会堵转；2026-12-03 实测）
     (10, 990),   # J5 腕回转（待标定）
     (300, 681),  # J6 夹爪（2026-12-01 换齿位后实测：全张=300，全闭=681）
 )
@@ -142,22 +143,40 @@ def _post_json(path, obj, timeout=5.0):
         raise RuntimeError("连不上 %s（Flask 没起？）：%s" % (path, e))
 
 
-def read_state(timeout=5.0):
+def read_state(timeout=5.0, retry=0, retry_gap=0.12):
     """读当前 6 路实际位置，返回 tuple[int x6]。
 
     🔴 这是全文件唯一的「真实状态来源」。任何一步动作之后都必须靠它确认，
     不能假设「发下去了就是到位了」—— 那正是开环控制的经典谎报。
+
+    retry：遇到「机械臂正在执行上一条命令」（/api/state 回 ok=False, busy=True）
+    时重试几次再放弃。合爪循环要连读二十多次，浏览器那边还有每秒一次的轮询会
+    短暂占住 cmd_lock；没有重试的话，任何一次撞车都会把整段合爪判成通信失败。
+    默认 0 = 保持原来的「一次不成就抛」，其它调用点行为不变。
     """
-    got = _post_json("/api/state", {}, timeout=timeout)
-    if not got.get("ok"):
-        raise RuntimeError("读状态失败：%s" % got.get("error", got))
-    positions = got.get("positions")
-    if not (isinstance(positions, list) and len(positions) == 6):
-        raise RuntimeError("状态格式异常：%r" % (positions,))
-    return tuple(int(p) for p in positions)
+    last = None
+    for k in range(int(retry) + 1):
+        got = _post_json("/api/state", {}, timeout=timeout)
+        if got.get("ok"):
+            positions = got.get("positions")
+            if not (isinstance(positions, list) and len(positions) == 6):
+                raise RuntimeError("状态格式异常：%r" % (positions,))
+            return tuple(int(p) for p in positions)
+        last = RuntimeError("读状态失败：%s" % got.get("error", got))
+        if k < int(retry) and got.get("busy"):
+            time.sleep(retry_gap)
+            continue
+        break
+    raise last
 
 
-def send_joint(target, timeout=5.0):
+def _is_err_no_move(resp):
+    """判断固件回执是不是 ERR,7（在线但位置没动）。"""
+    parts = [x.strip() for x in (resp or "").split(",")]
+    return len(parts) >= 2 and parts[0] == "ERR" and parts[1] == "7"
+
+
+def send_joint(target, timeout=5.0, allow_no_move=False):
     """发一条 $ARM,POS（6 路位置）并检查固件回执是否为 OK。
 
     🔴 为什么必须看 resp：/api/cmd 的 ok:true 只代表「串口写进去了」，
@@ -165,15 +184,26 @@ def send_joint(target, timeout=5.0):
     所以只能判前缀；失败是 `ERR,<code>[,<请求原文>]`（v2 起带命令回显，一眼能对上是谁那条）：
       4=忙/超时  5=故障/过温锁停  6=总线无应答  7=在线但位置没动
     只判 ok 不看 resp，就会把「帧格式写错」当成「执行成功」。
+
+    allow_no_move=True 时，`ERR,7` 不再抛异常，改为**返回 False**。
+    🔴 这个开关是给合爪循环用的：夹爪顶着物体时舵机本来就推不动，固件必然回 ERR,7
+       （判据见固件 arm_verify_joint：起点离目标 >10 单位、回读没到目标、实际位移 <3
+       单位 ⇒ ERR,7）。若这里把它当故障抛出去，合爪会在「该判堵转的那一步」直接失败，
+       永远夹不到 —— 堵转本来就是我们要找的信号，不是故障。
+
+    返回 True=固件回 OK；False=allow_no_move 且回 ERR,7；异常=其它失败。
     """
     payload = "ARM,POS," + ",".join(str(int(p)) for p in target)
     got = _post_json("/api/cmd", {"payload": payload}, timeout=timeout)
     if not got.get("ok"):
         raise RuntimeError("下发失败：%s" % got.get("error", got))
     resp = (got.get("resp") or "").strip()
-    if not resp.startswith("OK"):
-        raise RuntimeError("固件拒绝执行（resp=%r），6 路目标 = %s"
-                           % (resp, list(target)))
+    if resp.startswith("OK"):
+        return True
+    if allow_no_move and _is_err_no_move(resp):
+        return False
+    raise RuntimeError("固件拒绝执行（resp=%r），6 路目标 = %s"
+                       % (resp, list(target)))
 
 
 # ---------------------------------------------------------------------------
@@ -301,8 +331,10 @@ def plan_pick(x, y, z=None, hover=4.0, jaw_open=JAW_OPEN, jaw_close=JAW_CLOSE,
     if auto_tilt:
         got = best_tilt(x, y, z, ik=ik)
         if got is None:
-            raise ValueError("目标 (%.2f, %.2f, %.2f) 在 41~96° 内找不到不越软限位的姿态"
-                             % (x, y, z))
+            # 🔴 别写死角度区间：best_tilt 现在从 prefer(默认 90°) 扫到 floor(默认 0°)，
+            #    旧 PWM 臂的「41~96°」是作废口径，写在这里会误导排障。用不含数字的表述。
+            raise ValueError("目标 (%.2f, %.2f, %.2f) 自动扫描 tilt 后仍找不到"
+                             "不越软限位的姿态（默认扫描 90°→0°）" % (x, y, z))
         tilt = got[0]
     z_top = z + hover
 
@@ -447,168 +479,144 @@ def wait_jaw(target, timeout=None, tol=60, poll=0.08):
 
 
 # ---------------------------------------------------------------------------
-# 电压引导的分步合爪（接触即停）—— 是「接触检测」，不是「力控」
+# 位置堵转引导的分步合爪（夹到「快堵转」就停）—— 是「接触检测」，不是「力控」
 # ---------------------------------------------------------------------------
-# 🔴 总线舵机迁移：旧 ACS712 电流判据（$CUR，mA）已随固件 $CUR 命令一起删除。
-#    总线舵机用 $ARM,VIN 回读六路电压（mV），J6 抓取时电压随机械负载抬升，
-#    判据从「电流 mA」改为「电压 mV」。⚠️ 以下阈值是旧 mA 占位，必须实机标定：
-#     泄力后手掰 J6 全张→全闭，读 $ARM,VIN 的 J6 电压曲线，找「空载基线/接触/
-#     夹住/堵转」的 mV 台阶，再回填 GRIP_*_MV。标定完成前 grip_until_contact 会
-#     直接抛 NotImplementedError，避免用未标定阈值误判。
-VIN_SAMPLES          = 3      # 每次判定读几遍取中位数（接触后单次读数有毛刺）
-GRIP_STEP_COARSE     = 40     # 粗段步长 位置单位：离接触还远，走快点省时间
-GRIP_STEP_FINE       = 15     # 细段步长 位置单位：接近接触区必须小步，别一跨就过
-GRIP_COARSE_UNTIL    = 681    # 🔴 待标定：总线 J6 全闭=681，粗段终点标定后再设
-GRIP_RISE_MV         = None   # 🔴 待标定：「碰上了」弱判据 mV（只记候选点，不停爪）
-GRIP_HOLD_MV         = None   # 🔴 待标定：「夹住了」强判据 mV（到这儿才真停）
-GRIP_PRELOAD         = 40     # 备选：只出现弱信号、始终没到强判据时，再压这么多位置单位
-GRIP_STALL_MV        = None   # 🔴 待标定：兜底堵转电压 mV，超过就回退，别硬顶
-GRIP_DWELL_COARSE_S  = 0.22
-GRIP_DWELL_FINE_S    = 0.35
-GRIP_MAX_FROM_JUMP   = 80     # 单次 J6 跳变上限，超过就夹回来，防启动瞬态污染判据
-GRIP_SETTLE_S        = 0.35   # 到达起始点后的静置时间（等启动冲击过去再取基线）
-GRIP_MAX_JAW         = 681    # 总线 J6 全闭软限位；扫到这儿还没接触就判「夹空」
+# 🔴 判据演进史（别退回老方案）：
+#    ① 最早用 ACS712 电流（$CUR，mA）——随总线舵机固件一起删了。
+#    ② 迁到 $ARM,VIN 电压（mV）——2026-12-02 实测证伪：VIN 回的是母线电压，
+#       J6 全行程只晃 60mV/11.1V = 0.5%，空载全闭时反而更低，判不出接触。
+#    ③ 现在用**位置堵转**：分步合爪 + 回读，滞后持续变大且实测不再前进 ⇒ 顶住了。
+#       不预估物体尺寸、不依赖负载传感器，普通总线舵机就能跑。
+GRIP_STEP_POS        = 10     # 每步合爪的位置单位（0.24°/单位，10 单位≈2.4°）
+GRIP_STALL_LAG       = 8      # 「指令 - 实测」滞后超过它 + 实测不再前进 ⇒ 判堵转
+GRIP_STALL_STILL     = 3      # 实测相邻两步变化小于它 ⇒ 认为爪子已经走不动了
+GRIP_BACKOFF         = 10     # 判到堵转后把指令收到「实测值+这么多」：保持一个固定的位置误差
+                              # （≈1.3mm），靠它持续给出夹持力，而不是继续往物体里加码
+GRIP_DWELL_S         = 0.55   # 每步下发后等多久再回读（必须大于舵机斜坡时间）
+GRIP_EMPTY_POS       = 665    # 堵转点 ≥ 它的按「夹空」处理：爪子是自己合到底了
+GRIP_MAX_JAW         = 675    # 🔴 实测空载上限：指令 700 实测只到 675（差 -25）
+
+# 🔴 2026-12-02 作废「电压判据」：$ARM,VIN 回的是**母线电压**，不是电流。
+#   实测 J6 从 309 走到 657，六路里 J6 那一路只在 11043~11167 mV 之间晃（60mV，0.5%），
+#   而且全闭（无负载最轻）时反而更低。0.5% 的摆幅全在噪声里，拿它判「接触/夹住」
+#   必然误判。要真做力控得往固件加电流采样（INA219/ACS712 那一类），不是软件能补的。
+#   旧的 read_j6_vin_mv()/_median() 已随之删除，别再往回加。
+#
+# 现在用的是**位置式堵转判据**——不依赖任何负载传感器，也不预估物体尺寸：
+#   一步下发 10 单位，回读实际位置；当「指令-实测」的滞后达到 8 单位、并且实测
+#   相邻两步几乎不再前进（或固件连续两次回 ERR,7 推不动），就说明爪子顶到物体了
+#   ⇒ 再把指令收到「实测 + 10」，留 10 单位位置误差当作夹持预压停住。
+#   这正是「一直夹到快堵转之前就停」的物理含义：夹持力来自最后那点预压，
+#   而不是来自把物体夹扁（夹爪是柔性的，靠这点预压贴合变形）。
 
 
-def _median(vals):
-    """中位数。为什么不取平均：接触后的抖动是**单向毛刺**（爪在找平衡、
-    瓶身缓慢变形），中位数把偶发高/低点直接剔掉，平均值会被它拉偏。"""
-    s = sorted(vals)
-    n = len(s)
-    if n == 0:
-        raise ValueError("空序列没有中位数")
-    if n % 2:
-        return s[n // 2]
-    return (s[n // 2 - 1] + s[n // 2]) // 2
+def grip_until_stall(pose5, start=None, max_jaw=GRIP_MAX_JAW,
+                     step=GRIP_STEP_POS, lag_tol=GRIP_STALL_LAG,
+                     still_tol=GRIP_STALL_STILL, backoff=GRIP_BACKOFF,
+                     dwell=GRIP_DWELL_S, verbose=True,
+                     read_fn=None, send_fn=None):
+    """分步合爪，靠**位置堵转**判断「夹到了」，不预估物体尺寸、不依赖负载传感器。
 
+    返回 (jaw, lag, start)：
+        jaw   = 停住的 J6 **指令值**（= 堵转实测 + backoff）
+        lag   = 停下时「指令-实测」的滞后，越大说明压得越死
+        start = 起始位置（调用方算开口用）
+    判为夹空返回 None —— 调用方**绝不能抬臂**。
 
-def read_j6_vin_mv(samples=VIN_SAMPLES, gap=0.06):
-    """读 J6 电压（总线舵机 $ARM,VIN 第 6 路），多读几次取中位数，返回 int(mV)。
+    判据（两条同时满足才停）：
+      ① 滞后 = 指令 - 实测 ≥ lag_tol
+      ② 实测相邻两步前进量 < still_tol（已经走不动了），或固件连续两次回 ERR,7
 
-    🔴 总线舵机迁移：旧 $CUR/ACS712 电流判据已删除，改用 $ARM,VIN 电压回读。
-    回包格式：`$OK,VIN,<mv1>,...,<mv6>`，J6 是第 6 路（parts[7]）。
-    电压堵转判据（GRIP_*_MV）未标定前，本函数只供标定读数用。
+    🔴 为什么必须容忍 ERR,7（别改回去）：固件的 arm_verify_joint 规定「起点离目标
+       >10 单位、回读没到目标、实际位移 <3 单位 ⇒ ERR,7」。夹爪顶住物体时正好满足，
+       于是每推进一步固件都回 ERR,7。若 send_joint 把它当异常抛出，合爪会在该判堵转
+       的那一步直接中断，永远夹不到 —— 堵转本来就是判据要的信号。
+
+    🔴 为什么不再用电压：$ARM,VIN 回的是母线电压，实测全行程摆幅只有 0.5%
+       （11043~11167mV），而且空载全闭时更低，无法区分「夹住」和「夹空」。
+
+    pose5 = 前 5 路位置（J1~J5），只用来校验入参；真正下发的保持点是**实测值**
+            （见下面 hold 的说明），本函数只改 J6。
     """
-    vals = []
-    for _ in range(max(1, int(samples))):
-        got = _post_json("/api/cmd", {"payload": "ARM,VIN"})
-        if not got.get("ok"):
-            raise RuntimeError("读电压失败：%s" % got.get("error", got))
-        resp = (got.get("resp") or "").strip()
-        if not resp.startswith("OK,VIN,"):
-            raise RuntimeError("$ARM,VIN 回包异常：%r" % resp)
-        parts = resp.split(",")
-        try:
-            vals.append(int(parts[7]))   # parts: OK,VIN,mv1..mv6 → J6=index 7
-        except (IndexError, ValueError):
-            raise RuntimeError("$ARM,VIN 回包无法解析：%r" % resp)
-        time.sleep(gap)
-    return _median(vals)
-
-
-def grip_until_contact(pose5, start=None, max_jaw=GRIP_MAX_JAW,
-                       rise_mv=GRIP_RISE_MV, hold_mv=GRIP_HOLD_MV,
-                       preload=GRIP_PRELOAD, verbose=True):
-    """从 start 往 max_jaw 分步合爪，读到「明显夹住」的电压就停。
-
-    返回 (j6_pos, mv, base)；扫到 max_jaw 仍没接触则返回 None（夹空）。
-
-    🔴 总线舵机迁移：判据由 ACS712 电流（mA）改为 $ARM,VIN 电压（mV）。
-    ⚠️ 电压堵转阈值（GRIP_RISE_MV / GRIP_HOLD_MV / GRIP_STALL_MV）尚未实机标定，
-    本函数会直接抛 NotImplementedError，防止用占位阈值误判夹住/夹空。
-    标定法：泄力后手掰 J6 全张→全闭，逐点读 read_j6_vin_mv()，
-    找「空载基线 / 接触抬升 / 夹住台阶」的 mV 值，回填常量后再启用本函数。
-
-    pose5 = 前 5 路位置（J1~J5），全程保持不动；本函数**只改 J6**。
-    返回 None 时调用方**绝不能抬臂**——那说明爪子是空的。
-    """
-    if rise_mv is None or hold_mv is None or GRIP_STALL_MV is None:
-        raise NotImplementedError(
-            "总线舵机 J6 电压堵转阈值（GRIP_RISE_MV/GRIP_HOLD_MV/GRIP_STALL_MV）未标定："
-            "请先泄力手掰 J6 全张→全闭，用 read_j6_vin_mv() 逐点读 $ARM,VIN 找台阶后回填")
-
     pose5 = tuple(int(p) for p in pose5)
     if len(pose5) != 5:
         raise ValueError("pose5 必须是 5 个位置（J1~J5），收到 %d 个" % len(pose5))
 
-    real = int(read_state()[5])
-    if start is None:
+    # 🔴 通信层可注入（2026-12-06 修）：本模块默认走 HTTP→Flask，但视觉闭环脚本
+    #    （grasp_approach.py）为了独占相机/串口，运行前必须把 Flask 停掉 ——
+    #    那种场景下 HTTP 版必然报「连不上 /api/state」，合爪永远走不到。
+    #    调用方可以传 read_fn()/send_fn(target)，直接用串口；判据、步长、回退
+    #    全部复用这一份实现，不另抄一套。
+    read = read_fn if read_fn is not None else (lambda: read_state(retry=4))
+    send = send_fn if send_fn is not None else (
+        lambda tgt: send_joint(tgt, allow_no_move=True))
+
+    real6 = read()
+    real = int(real6[5])
+    # 🔴 前 5 路用**实测值**当保持点，不用调用方给的 pose5（那是闭环目标）。
+    #    _move_verified 收敛判据是 ±3 单位，指令和实际本来就差几单位；若照 pose5 下发，
+    #    合爪过程中臂还会再挪这 3 单位（25cm 半径上约 3mm），足以把刚对好的方块推歪。
+    #    取实测值 = 这条命令下发后前 5 路位移为 0，臂一动不动。
+    hold = [int(v) for v in real6[:5]]
+    start = int(start) if start is not None else real
+    if start > real:
+        # 只许往里收，不许先张开再收：先张会把已经到位的物体放跑
         start = real
-    start = int(start)
-
-    # 起点不许离当前位置太远：大跳变的启动冲击会假冒「夹住」。
-    if abs(start - real) > GRIP_MAX_FROM_JUMP:
-        start = real + (GRIP_MAX_FROM_JUMP if start > real else -GRIP_MAX_FROM_JUMP)
-        if verbose:
-            print("  ⚠ 起点离当前 J6=%d 太远（单次跳变上限 %d位置单位）⇒ 改为从 %d 起扫"
-                  % (real, GRIP_MAX_FROM_JUMP, start))
     if start != real:
-        send_joint(list(pose5) + [start])
-        time.sleep(GRIP_SETTLE_S)     # 等启动冲击过去，否则第一读数不可信
+        # 张开途中被挡住也会回 ERR,7，这里同上，属正常，不当中断
+        send(hold + [start])
+        time.sleep(dwell)
 
-    base = read_j6_vin_mv()
-    rise = base + int(rise_mv)
-    hold = base + int(hold_mv)
-    if verbose:
-        print("  基线 %d mV（%d 次中位数）｜碰上 基线+%d｜夹住 基线+%d｜J6 %d → %d"
-              % (base, VIN_SAMPLES, rise_mv, hold_mv, start, max_jaw))
-
-    cand = None          # 首次「碰上了」的位置：不停爪，只记下来当备选
-    last = (start, base)
+    prev = None
+    no_move = 0          # 连续几次「固件回 ERR,7（推不动）」
     p = start
     while p <= max_jaw:
-        send_joint(list(pose5) + [p])
-        time.sleep(GRIP_DWELL_COARSE_S if p < GRIP_COARSE_UNTIL
-                   else GRIP_DWELL_FINE_S)
-        mv = read_j6_vin_mv()
-        last = (p, mv)
+        moved = send(hold + [p])
+        no_move = 0 if moved else (no_move + 1)
+        time.sleep(dwell)
+        got = int(read()[5])
+        lag = p - got
         if verbose:
-            print("    J6=%-4d → %+4d mV" % (p, mv - base))
+            print("    J6 指令 %-4d → 实测 %-4d  滞后 %+3d%s"
+                  % (p, got, lag, "" if moved else "   [推不动]"))
 
-        if mv >= GRIP_STALL_MV:
-            back = max(start, p - 60)
-            send_joint(list(pose5) + [back])
-            raise RuntimeError("电压 %d mV 超兜底阈值 %d，已回退到 J6=%d"
-                               % (mv, GRIP_STALL_MV, back))
-
-        # 强判据：明显夹住了 ⇒ 就停在这里，不再往里合（再合只会压坏物体＋发热）
-        if mv >= hold:
+        # 判堵转：滞后够大，且「实测不再前进」或「连续两次推不动」。
+        # 🔴 为什么要加 no_move>=2：固件的 ERR,7 阈值是 10 单位，而判据是 8，
+        #    物体停下的位置若正好落在两个指令点之间，第一次「推不动」时滞后已经
+        #    超过 10，光靠「相邻两步差 <3」这一条会漏判。连续两次推不动是硬证据。
+        if lag >= lag_tol and ((prev is not None and (got - prev) < still_tol)
+                               or no_move >= 2):
+            if got >= GRIP_EMPTY_POS:
+                if verbose:
+                    print("  ⚠ 停到 J6=%d 才停住（≥%d）⇒ 爪子自己合到底，判「夹空」"
+                          % (got, GRIP_EMPTY_POS))
+                return None
+            back = min(max_jaw, got + int(backoff))
+            send(hold + [back])
+            time.sleep(dwell)
             if verbose:
-                print("  ✅ 夹住：J6=%d，%d mV（基线+%d）" % (p, mv, mv - base))
-            return p, mv, base
+                print("  ✅ 夹住：堵转于 J6=%d（滞后 %d），指令收到 %d 保持夹持力"
+                      % (got, lag, back))
+            return back, lag, start
 
-        # 弱判据：只是「碰上了」⇒ 记下候选点，继续等强判据
-        if cand is None and mv >= rise:
-            cand = p
-            if verbose:
-                print("    · 首次接触 J6=%d（基线+%d），继续压到「夹住」为止"
-                      % (p, mv - base))
+        prev = got
+        p += int(step)
 
-        p += GRIP_STEP_COARSE if p < GRIP_COARSE_UNTIL else GRIP_STEP_FINE
-
-    # 扫完只有弱信号：在候选点后补一段固定预压量，绝不一路合到底
-    if cand is not None:
-        top = min(int(cand) + int(preload), max_jaw)
-        send_joint(list(pose5) + [top])
-        time.sleep(GRIP_DWELL_FINE_S)
-        mv = read_j6_vin_mv()
-        if verbose:
-            print("  ✅ 夹住（弱信号+预压 %d位置单位）：J6=%d，%d mV（基线+%d）"
-                  % (preload, top, mv, mv - base))
-        return top, mv, base
-
-    if verbose and last is not None:
-        print("  ⚠ 扫到 J6=%d 仍未接触（最后 %d mV）⇒ 判「夹空」"
-              % (last[0], last[1]))
+    if verbose:
+        print("  ⚠ 合到 J6=%d 都没有阻挡 ⇒ 判「夹空」" % max_jaw)
     return None
+
+
+# 兼容旧名：外部还有按 grip_until_contact 调的代码/文档
+grip_until_contact = grip_until_stall
 
 
 def run_plan(plan, yes=False, dry_run=False, dynamic_grip=False):
     """依次执行计划里的每一步，每步都等到位再走下一步。
 
     dynamic_grip=True 时，「合爪」那一步不再发计划里的固定位置，而是调用
-    grip_until_contact() 用电压判据当场决定夹持位置；判为夹空则**不抬臂**、
-    返回 7。
+    grip_until_stall() 用**位置堵转**判据当场决定夹持位置（不预估物体尺寸、
+    不依赖负载传感器）；判为夹空则**不抬臂**、返回 7。
 
     返回 0 = 全部到位；2 = 有步骤超时（已在 stderr 说明）；3 = 被限位警告拦下；
     4 = 通信失败；7 = 合爪判为夹空（爪里没有东西，停在原处）。
@@ -619,7 +627,7 @@ def run_plan(plan, yes=False, dry_run=False, dynamic_grip=False):
         if step.note:
             print("        %s" % step.note)
         if dynamic_grip and "合爪" in step.name:
-            print("        （J6 由电压判据动态决定，上面的 %d 只是占位）"
+            print("        （J6 由位置堵转判据动态决定，上面的 %d 只是占位）"
                   % step.positions[5])
 
     if plan.warnings:
@@ -636,7 +644,7 @@ def run_plan(plan, yes=False, dry_run=False, dynamic_grip=False):
         return 3
 
     for i, step in enumerate(plan.steps, 1):
-        # 🔴 动态合爪：不发那条写死的位置，改用电压判据当场算夹持位置。
+        # 🔴 动态合爪：不发那条写死的位置，改用**位置堵转**判据当场算出夹持位置。
         #    为什么放在 send_joint 之前：一旦先发了全闭位置，爪子已经夹上去了，
         #    再"动态"就没意义了（而且可能已经过夹）。
         if dynamic_grip and "合爪" in step.name:
@@ -649,18 +657,19 @@ def run_plan(plan, yes=False, dry_run=False, dynamic_grip=False):
                       file=sys.stderr)
                 return 4
             if got is None:
-                print("❌ 第 %d 步「%s」判为夹空（电压全程没抬升）。"
-                      % (i, step.name), file=sys.stderr)
+                print("❌ 第 %d 步「%s」判为夹空（J6 一路合到 %d 都没有阻滞）。"
+                      % (i, step.name, GRIP_MAX_JAW), file=sys.stderr)
                 print("   **不要抬臂**：爪里没有东西，抬起来就是空抓。"
                       "先确认物体还在原位、有没有被推偏。", file=sys.stderr)
                 return 7
-            jaw, mv, base = got
+            jaw, lag, start_pos = got
             # 后续「保持夹紧」的步骤同步成实际夹持值；
             # 张爪步骤（J6=JAW_OPEN）不能动，否则会把东西半路丢掉。
             for later in plan.steps[i:]:
                 if later.positions[5] == step.positions[5]:
                     later.positions = tuple(later.positions[:5]) + (jaw,)
-            print("    ✓ 夹住 J6=%d（%d mV，基线+%d）" % (jaw, mv, mv - base))
+            print("    ✓ 夹住 J6=%d（从 %d 起扫，堵转滞后 %d 单位，保持值 %d）"
+                  % (jaw, start_pos, lag, jaw))
             continue
 
         # 🔴 通信异常必须单独接住：串口中途掉线（CH341 被 USB 复位）时
@@ -871,17 +880,16 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     p_state = sub.add_parser("state", help="读当前 6 路位置")
     p_home = sub.add_parser("home", help="回初始位")
-    p_grip = sub.add_parser("grip", help="电压引导分步合爪：夹到接触就停")
+    p_grip = sub.add_parser("grip", help="位置堵转分步合爪：夹到快堵转就停")
     p_grip.add_argument("--from", dest="from_pos", type=int, default=None,
-                        help="起始 J6 位置，默认当前实际值；离当前位置超过 %d位置单位 会被"
-                             "夹回（大跳变的启动冲击会假冒「夹住」）"
-                             % GRIP_MAX_FROM_JUMP)
+                        help="起始 J6 位置，默认当前实际值")
     p_grip.add_argument("--max", dest="max_jaw", type=int, default=GRIP_MAX_JAW,
-                        help="扫到这里仍未接触就判夹空，默认 %d" % GRIP_MAX_JAW)
-    p_grip.add_argument("--hold", dest="hold_mv", type=int, default=GRIP_HOLD_MV,
-                        help="「夹住」判据 mV（相对基线），标定后默认 %s" % GRIP_HOLD_MV)
-    p_grip.add_argument("--rise", dest="rise_mv", type=int, default=GRIP_RISE_MV,
-                        help="「碰上」判据 mV，只记候选点不停爪，标定后默认 %s" % GRIP_RISE_MV)
+                        help="扫到这里仍未堵转就判夹空，默认 %d（空载实测上限）"
+                             % GRIP_MAX_JAW)
+    p_grip.add_argument("--step", dest="step", type=int, default=GRIP_STEP_POS,
+                        help="每步位置单位，默认 %d" % GRIP_STEP_POS)
+    p_grip.add_argument("--lag", dest="lag_tol", type=int, default=GRIP_STALL_LAG,
+                        help="判堵转的滞后阈值（指令-实测），默认 %d" % GRIP_STALL_LAG)
     p_grip.add_argument("--lift", dest="lift_dj2", type=int, default=0,
                         help="夹住后把 J2 抬多少 位置单位（+60 为经验值），0=不抬，默认 0")
     for nm in ("pick", "place"):
@@ -918,13 +926,11 @@ def main():
         print("  当前位置 %s" % (list(positions),))
 
         if args.dry_run:
-            base = read_j6_vin_mv()
-            print("  基线电压 %d mV（只读，不动臂）" % base)
-            print("  判据：碰上 基线+%s mV（不停爪）／夹住 基线+%s mV（停爪）"
-                  % (args.rise_mv, args.hold_mv))
-            print("  J6 %s → %d｜粗步 %d位置单位 / 细步 %d位置单位"
+            print("  判据：位置堵转（指令-实测滞后 ≥ %d 且实测不再前进）"
+                  % args.lag_tol)
+            print("  J6 %s → %d｜步长 %d位置单位｜堵转后把指令收到「实测+%d」保持夹持力"
                   % (args.from_pos or positions[5], args.max_jaw,
-                     GRIP_STEP_COARSE, GRIP_STEP_FINE))
+                     args.step, GRIP_BACKOFF))
             print("\n[dry-run] 一条动作命令都没有发出去。")
             return 0
 
@@ -932,26 +938,18 @@ def main():
             print("\n加 --yes 才会真的合爪（现在什么都没发）。")
             return 3
 
-        try:
-            got = grip_until_contact(positions[:5], start=args.from_pos,
-                                     max_jaw=args.max_jaw,
-                                     rise_mv=args.rise_mv,
-                                     hold_mv=args.hold_mv)
-        except RuntimeError as exc:
-            print("❌ 合爪中止：%s" % exc, file=sys.stderr)
-            return 4
-        except NotImplementedError as exc:
-            print("❌ %s" % exc, file=sys.stderr)
-            return 4
+        got = grip_until_stall(positions[:5], start=args.from_pos,
+                               max_jaw=args.max_jaw, step=args.step,
+                               lag_tol=args.lag_tol)
 
         if got is None:
-            print("❌ 没夹到东西（电压全程没抬升）。**别抬臂**——"
+            print("❌ 没夹到东西（一路合到底都没堵转）。**别抬臂**——"
                   "先确认物体还在爪间、位置有没有偏。", file=sys.stderr)
             return 6
 
-        jaw, mv, base = got
-        print("\n✅ 停在 J6=%d（基线 %d → %d mV，+%d）"
-              % (jaw, base, mv, mv - base))
+        jaw, lag, start_pos = got
+        print("\n✅ 停在 J6=%d（从 %d 起扫，堵转滞后 %d 单位）"
+              % (jaw, start_pos, lag))
 
         def _curl(positions6):
             """把一条 JOINT 直接渲染成可粘贴的 curl。

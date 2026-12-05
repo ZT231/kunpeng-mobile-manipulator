@@ -11,10 +11,11 @@ voice_gateway.py —— 鲲鹏侧语音入口网关（阶段 2 / B 项，2026-11
        🔴 默认 **dry-run**：只打印「本该发什么」，真要臂动必须显式加 `--apply`。
 规范定义：这是**协议适配层（Gateway / Anti-Corruption Layer）+ 本地仲裁器（Local
          Arbiter）**。输入是受限帧 `$ASR,<文本>*<CK>\\r\\n`，输出是固件原生命令字；
-         隔离「外部语音协议」与「内部执行链路」。架构依据
-         `docs/机械臂小车+语音-可行性与落地路线.md` 第六节「快慢双通道 + 本地仲裁」：
+         隔离「外部语音协议」与「内部执行链路」。架构依据（原
+         `docs/机械臂小车+语音-可行性与落地路线.md` 已不存在，结论保留）：
+         「快慢双通道 + 本地仲裁」——
          **LLM / 意图层只"提议"，本地仲裁器才有"授权动作"的权力**；会动的走本地快通道，
-         会说话的走云端慢通道。落地顺序依据 `docs/核心化路线图-ESP32与IoT.md` 阶段 2。
+         会说话的走云端慢通道。落地顺序见 `docs/固件与ESP32开发.md`「三、ESP32 与 IoT 核心化路线」阶段 2。
 
 🔴 为什么不改 web_control.py / 不直连串口：
   5000 网页服务是**已实机验收**的主链路（眼在手全链、14 次重复性、三条闸门都在它上面），
@@ -37,8 +38,7 @@ voice_gateway.py —— 鲲鹏侧语音入口网关（阶段 2 / B 项，2026-11
   2) 帧格式 `$ASR,<文本>*<CK>` 沿用 `llm/text_gateway.py` 的**建议草案**，未与 ESP32 实机对齐；
   3) ✅ **阶段 2 网关链路 2026-11-14 16:40 已上板实机验证**：38 项本机单测 + 四层硬判据全绿
      （假帧 `$ASR,回初始位*61` → `$OK,ARM,HOME*27` → `/api/state` 位置回初始位 → 日志 `sent:true` → 肉眼见臂动），
-     记录见 `docs/上板验收-语音网关阶段2.md`。🔴 但**语音入口整体仍 🔶**：ESP32 已烧录实机（TCP 9000/采音），
-     帧草案未与 ESP32 对齐，**不许写成「语音控制已实现 / 语音→动作闭环 / 已接 ESP32」**；
+     记录见 `docs/KunPeng部署与语音网关上板验收.md`「二、阶段 2 上板验收」。🔴 但**语音入口整体仍 🔶**：ESP32 已烧录实机（TCP 9000 自检帧 + 9001 音频 10s/320000B），`$ASR` 仅语法层对齐、语义层未对齐，**不许写成「语音控制已实现 / 语音→动作闭环 / 已接 ESP32」**；
   4) 急停在**网关层**冻结后续下发（`_frozen`），并把 `$ARM,STOP` 转发给固件让六轴原地停；
      位置反馈由 $ARM,READ 提供。固件侧现已支持**运动中 STOP**：收帧是深度 4 环形队列，
      `arm_wait_job` 每 20ms 泵一次队列，STOP 最坏 ~20ms 下发停帧；被它打断的运动命令回 `ERR,4`
@@ -141,15 +141,29 @@ _configure_stdout()   # 模块加载即配置一次；失败也不影响，_emit
 # 常量集中放这一块：改配置只改这里，别散到函数里
 # ---------------------------------------------------------------------------
 DEFAULT_HOST = "127.0.0.1"          # 🔴 默认只本机可连；要 ESP32 进来须显式 --host 0.0.0.0
-DEFAULT_PORT = 9000                  # 对齐 docs/核心化路线图-ESP32与IoT.md 阶段 1/2
+DEFAULT_PORT = 9000                  # 对齐 docs/固件与ESP32开发.md「三、ESP32 与 IoT 核心化路线」阶段 1/2
 DEFAULT_BASE_URL = "http://127.0.0.1:5000"
 HTTP_TIMEOUT_S = 5.0
+# 整段流式轨迹类命令（HOME / RESUME，白名单里能真动的两条）必须给更长的等待：
+# 固件要等整段轨迹走完才回帧，常态 ≤3.9s、过温 40% 档 ≈9.2s。沿用 5s 会在「臂还在走」时先弃权，
+# 报一个假的超时（与 web_control.py 的 _cmd_timeout 同口径：3.7×2.5+0.6 ≈ 9.85s，这里再留余量）。
+HTTP_TIMEOUT_MOVE_S = 12.0
+_MOVE_PAYLOADS = ("ARM,POS", "ARM,HOME", "ARM,RESUME")
+
+
+def _timeout_for(payload):
+    """一条命令该等多久：动整臂的按 12s，其余 5s（查询/急停都是毫秒级）。"""
+    return HTTP_TIMEOUT_MOVE_S if (payload or "").upper().startswith(_MOVE_PAYLOADS) else HTTP_TIMEOUT_S
 MAX_FRAME_BYTES = 256               # 超长帧直接拒，别让一个坏客户端把缓冲撑爆
 
 # 总线舵机 $ARM 命令字（arm_robot.c：POS/J/HOME 回读确认后才回 OK，约 100ms 起）
 CMD_HOME = "ARM,HOME"
-CMD_STOP = "ARM,STOP"        # 六轴「暂停」：舵机保留目标、原地停住；ARM,RESUME 继续走
-CMD_RESUME = "ARM,RESUME"    # 只解除「暂停」，不解除过温锁停（那个要 $ARM,CLRFAULT）
+CMD_STOP = "ARM,STOP"        # 六轴原地停（不可「续走」：被打断的那条作业已作废，见 docs 第十一节 7）
+# 🔴 恢复**不**下发 ARM,RESUME。那条命令 2026-12-01 起是「从当前位置重新规划、走回上次 POS/HOME 的目标」，
+#    而急停之后自动回冲恰恰是最危险的自动化动作（人手/工件可能还在工作区里）。
+#    恢复只解网关自己的 `_estop` 冻结，对固件发一条幂等的 PING（顺带当链路探活）；
+#    真要回上次目标，用网页的「回到上次目标」按钮 —— 那是一个显式、带说明的动作。
+CMD_RESUME = "PING"
 
 # 急停 / 恢复词：🔴 故意放在**意图解析之前**做文本匹配。
 # 急停必须最快，不能等一个可能返回 unknown 的翻译员慢慢查表。
@@ -315,6 +329,8 @@ def arbitrate(text, estop_active=False):
                               reason="急停优先：冻结输出，仅「恢复」可解除")
 
     # ② 恢复：解除急停（未急停时也允许，对固件是幂等的）
+    #    🔴 这里**故意只解冻、不发会动的命令**（payload 是 PING，见 CMD_RESUME 的说明）：
+    #       急停后自动回冲是最危险的自动化动作。要回上次目标，用网页「回到上次目标」按钮。
     if _match_resume(stripped):
         return ArbiterVerdict(decision=Decision.ALLOW, payload=CMD_RESUME,
                               tag="RESUMED", set_estop=False,
@@ -379,9 +395,10 @@ def build_reply(payload):
 # ---------------------------------------------------------------------------
 # 下发层：唯一会碰硬件的地方，独立成一个函数方便单测替换
 # ---------------------------------------------------------------------------
-def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=HTTP_TIMEOUT_S):
+def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=None):
     """把固件命令字发给已实机验收的网页服务，并检查固件回执（会碰硬件）。
 
+    timeout=None ⇒ 按命令自己算（`_timeout_for`：HOME/RESUME 这类整臂轨迹给 12s）。
     🔴 为什么必须看 resp：`/api/cmd` 的 `ok:true` 只代表「串口写进去了」，
     固件真正执行结果在 `resp` 里（`OK,...` / `ERR,2,<回显>` 未知命令 / `ERR,3,<回显>` 参数错 /
     `ERR,4,<回显>` 忙或作业未完成 / `ERR,5,<回显>` 故障 / `ERR,6,<回显>` 舵机总线无应答 /
@@ -391,6 +408,8 @@ def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=HTTP_TIMEOUT_S):
     这条与 `action_primitives.send_joint()` 是同一套口径。
     """
     body = json.dumps({"payload": payload}).encode("utf-8")
+    if timeout is None:
+        timeout = _timeout_for(payload)
     req = urllib.request.Request(
         base_url + "/api/cmd", data=body,
         headers={"Content-Type": "application/json"}, method="POST")
@@ -406,6 +425,10 @@ def send_cmd(payload, base_url=DEFAULT_BASE_URL, timeout=HTTP_TIMEOUT_S):
     # 固件成功回的是 `OK,ARM,HOME,<ms>` / `OK,ARM,STOP`（都带后缀，不是裸 OK），只能判前缀
     if not ack.startswith("OK"):
         raise RuntimeError("固件拒绝执行（resp=%r），命令字 = %s" % (ack, payload))
+    # 🔴 `OK,ARM,RESUME,0` 是「没有可恢复的目标，一步没动」：帧被受理了，但臂没动。
+    #    只判 OK 前缀会把它当成功回给用户（旧固件对「继续」就是这么假成功的），所以单独拦一道。
+    if ack == "OK,ARM,RESUME,0":
+        raise RuntimeError("没有可恢复的目标：上电后还没发过 POS/HOME（点动不算），臂没有动")
     return ack
 
 

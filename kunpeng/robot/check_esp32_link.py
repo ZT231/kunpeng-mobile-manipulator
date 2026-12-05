@@ -11,9 +11,9 @@ check_esp32_link.py · ESP32-S3 链路「四层硬判据」自动判定（离线
   1. 本脚本只读文本文件，**不改任何工程文件、不发任何串口命令、不动机械臂**；
   2. 四层全绿只证明「ESP32 -> Wi-Fi -> 鲲鹏网关」链路通，**不等于**语音识别/抓取/ESP-SR 已实现；
   3. 判定通过 ≠ 抬档。仍需人工把结论填进
-     `docs/明日回教室-ESP32照跑清单.md` 第八节记录表并回报，才统一订文档；`esp32/` 档位仍 🔶。
+     `docs/固件与ESP32开发.md`「四、照跑清单」第八节记录表并回报，才统一订文档；`esp32/` 档位仍 🔶。
 
-判据出处：`docs/明日回教室-ESP32照跑清单.md` 第五节 D 表（4 层）+ 第八节记录表。
+判据出处：`docs/固件与ESP32开发.md`「四、照跑清单」第五节 D 表（4 层）+ 第八节记录表。
 
 --- README 三行法 ---
 ① 用了什么语法/技术：纯标准库 `argparse`（命令行参数）/ `pathlib`（读文件）/
@@ -38,7 +38,7 @@ import re
 import sys
 from pathlib import Path
 
-# ---- 期望看到的应答帧（CK 由 docs/上板验收-语音网关阶段2.md 实算过）----
+# ---- 期望看到的应答帧（CK 由 docs/KunPeng部署与语音网关上板验收.md「二、阶段 2 上板验收」实算过）----
 OK_ESTOP = "$OK,ESTOP*75"
 OK_RESUME = "$OK,RESUMED*75"
 ERR2 = "$ERR,2*5B"
@@ -105,7 +105,14 @@ def check_layer2(uart_text):
 
 
 def check_layer3(gw_text):
-    """第 3 层：鲲鹏网关日志里必须有 STOP/RESUME 两条记录，且 apply=false（dry-run）。"""
+    """第 3 层：鲲鹏网关日志里必须有「急停」与「恢复」两条记录，且 apply=false（dry-run）。
+
+    🔴 判据必须跟网关实际写进日志的 payload 对齐（2026-12-06 修）：
+       网关发的是 `ARM,STOP`（CMD_STOP），恢复发的是 `PING`（CMD_RESUME，
+       故意不再发 ARM,RESUME —— 急停后自动回冲太危险）。
+       以前这里只认字面量 "STOP"/"RESUME"，于是第 3 层**永远 FAIL**，
+       而自测用的假日志也照抄了 "STOP"，把这个问题藏了起来。
+    """
     hits = []
     applied = []
     for line in gw_text.splitlines():
@@ -118,17 +125,24 @@ def check_layer3(gw_text):
             continue
         if not isinstance(rec, dict):
             continue
-        if rec.get("payload") in ("STOP", "RESUME"):
-            hits.append((rec.get("payload"), rec.get("apply")))
-            if rec.get("apply") is True:
-                applied.append(rec.get("payload"))
+        pl = str(rec.get("payload") or "").strip().upper()
+        if pl.endswith("STOP"):            # ARM,STOP / STOP 都算
+            kind = "STOP"
+        elif pl in ("PING", "ARM,PING"):   # 恢复 = 幂等 PING
+            kind = "RESUME"
+        else:
+            continue
+        hits.append((kind, rec.get("apply"), pl))
+        if rec.get("apply") is True:
+            applied.append(pl)
     if applied:
         return False, "日志出现 apply=true（%s）⇒ 这不是 dry-run，先停掉 --apply 再验" % ",".join(applied)
-    got_stop = any(p == "STOP" and a is False for p, a in hits)
-    got_resume = any(p == "RESUME" and a is False for p, a in hits)
+    got_stop = any(k == "STOP" and a is False for k, a, _p in hits)
+    got_resume = any(k == "RESUME" and a is False for k, a, _p in hits)
     if not (got_stop and got_resume):
-        return False, "缺 dry-run 记录：需 payload=STOP 与 RESUME 各一条且 apply=false，实得 %s" % (hits or "空")
-    return True, "payload=STOP / RESUME 各一条，apply=false（确认没真下发）"
+        return False, ("缺 dry-run 记录：需「急停(ARM,STOP)」与「恢复(PING)」各一条且 "
+                       "apply=false，实得 %s" % (hits or "空"))
+    return True, "ARM,STOP / PING 各一条，apply=false（确认没真下发）"
 
 
 def check_layer4(probe_text):
@@ -175,8 +189,8 @@ def run(uart_text, gw_text, probe_text, notes):
     npass = sum(1 for ok, _ in results if ok)
     _emit("")
     _emit("RESULT: PASS=%d FAIL=%d" % (npass, 4 - npass))
-    _emit("🔴 判定通过 ≠ 抬档：把结果填进 docs/明日回教室-ESP32照跑清单.md 第八节记录表并回报，")
-    _emit("   才统一订文档；esp32/ 已烧录实机（TCP 9000/采音），语音入口整体档位仍 🔶（识别未接）。")
+    _emit("🔴 判定通过 ≠ 抬档：把结果填进 docs/固件与ESP32开发.md「四、照跑清单」第八节记录表并回报，")
+    _emit("   才统一订文档；esp32/ 已烧录实机（TCP 9000 往返 + 9001 音频 10s/320000B），语音入口整体档位仍 🔶（识别未接）。")
     return 0 if npass == 4 else 1
 
 
@@ -193,8 +207,11 @@ I (850) voice_main: 中文帧默认关闭（SEND_CN_HOME_FRAME=0），明天联�
 """
 
 GOOD_GW = (
-    '{"accepted": true, "payload": "STOP", "apply": false, "sent": false, "dry_run_note": "本该下发 STOP"}\n'
-    '{"accepted": true, "payload": "RESUME", "apply": false, "sent": false, "dry_run_note": "本该下发 RESUME"}\n'
+    # 🔴 必须照抄网关**真实**写进日志的 payload：急停 ARM,STOP、恢复 PING。
+    #    以前这里写成 "STOP"/"RESUME"，跟真实日志对不上，于是自测通过、
+    #    真跑第 3 层却永远 FAIL —— 假日志把 bug 藏了（2026-12-06 修）。
+    '{"accepted": true, "payload": "ARM,STOP", "apply": false, "sent": false, "dry_run_note": "本该下发 ARM,STOP"}\n'
+    '{"accepted": true, "payload": "PING", "apply": false, "sent": false, "dry_run_note": "恢复只发 PING"}\n'
 )
 
 GOOD_PROBE = "$OK,ESTOP*75\n$OK,RESUMED*75\n"
