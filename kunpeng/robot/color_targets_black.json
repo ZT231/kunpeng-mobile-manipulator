@@ -1,0 +1,16 @@
+{
+  "_note": "仅用于物体级闭环自检：把标定板的黑方块当成'目标物体'。roi 只框棋盘格中部（避开右侧暗物和下方黑色夹爪），morph 用 1 以免相邻黑方块被连成一个巨块。不要覆盖 color_targets_config.json。",
+  "min_area": 2500,
+  "roi": [600, 80, 900, 520],
+  "morph": {
+    "open_ksize": 1,
+    "close_ksize": 1
+  },
+  "colors": {
+    "black": {
+      "ranges": [
+        [[0, 0, 0], [180, 255, 90]]
+      ]
+    }
+  }
+}
