@@ -7,14 +7,14 @@
 > 自画核心板 / 扩展板**仍待焊**，用于最终装车集成，与成品板是两条并行的线，不冲突。
 > **软件**：🔶 **ESP-IDF 工程骨架已落盘（14 个文件，含 `tcp_client.c/.h` TCP 上行层与 `audio_tx.c/.h` PCM 上行）；PC 整机 `idf.py build` 已通过，已烧录实机验证（SoftAP/TCP 9000/采音）**。
 > 已有：Wi-Fi SoftAP 热点、I2S 采音、`$ASR,...*CK` 封帧、**Wi-Fi TCP 上行鲲鹏网关**（`tcp_client.c/.h`，一次一连接收发一帧）。
-> **11-14 晚**：PC 上用现成 ESP-IDF v5.5.5 在纯 ASCII 副本 `D:\esp\s3_voice` 跑了 `idf.py set-target esp32s3`（**rc=0**）+ 整机 `idf.py build` **通过**（`Project build complete`、`BUILD_RC=0`、`tcp_client.c` 编译链接成功、产物 4 件齐全，回读记录见 `docs/明日回教室-ESP32照跑清单.md` 第一节）；
+> **11-14 晚**：PC 上用现成 ESP-IDF v5.5.5 在纯 ASCII 副本 `D:\esp\s3_voice` 跑了 `idf.py set-target esp32s3`（**rc=0**）+ 整机 `idf.py build` **通过**（`Project build complete`、`BUILD_RC=0`、`tcp_client.c` 编译链接成功、产物 4 件齐全，回读记录见 `docs/固件与ESP32开发.md`「一、ESP-IDF 环境与首次 build」）；
 > 🔴 **编译通过 ≠ 实机**：已烧录实机验证（SoftAP/TCP 9000/采音），档位仍 🔶，不许写「已接 ESP32 语音链路 / 语音控制已实现」。
 > **未写**：WakeNet 唤醒、命令词识别（MultiNet）、ST7789 显示、语音→动作序列、ESP32 遥测进 EMQX。
 > 🔴 **自检帧是写死的 `$ESTOP*5D` / `$RESUME*19` 纯 ASCII 快速通道**（网关 dry-run 也回 `$OK`，**默认固件不会让臂动**）；
 > 中文 `$ASR,回初始位*61` 已写好但由 `SEND_CN_HOME_FRAME=0` 默认关闭（`--apply` 下会真让臂回初始位，明天确认安全再开）。
-> **前置条件已部分达成**（原三条）：① 主链路稳定 → ✅ 已通；② 手眼至少一次实标 → ✅ **已实标 12 组、resid 1.60mm**；③ 语音前端自身调通 → 🔶 **待做（当前唯一阻塞）**。
+> **前置条件已部分达成**（原三条）：① 主链路稳定 → ✅ 已通；② 手眼至少一次实标 → ✅ 2026-12-02 已按现行零位重标（`handeye_X.json` `valid:true/OK`；旧 12 组/`resid 1.60mm` 数据作废）；③ 语音前端自身调通 → 🔶 **待做（当前唯一阻塞）**。
 > 鲲鹏侧 `kunpeng/llm/text_gateway.py` 仍是**离线文本入口网关草案**（🔶，mock、只打印不下发），不是「语音控制已实现」。
-> 依据：`docs/简历-具身智能项目条目.md`、`kunpeng/llm/README.md` 第六节、`README.md` 三大核心支柱表。
+> 依据：`docs/00-项目总览与硬数据速查.md` §五（简历口径）、`kunpeng/llm/README.md` 第六节、`README.md` 三大核心支柱表。
 
 ---
 
@@ -28,7 +28,7 @@
 | WakeNet | 「嘿 Siri」那种：一直听着、听到固定唤醒词才醒 | 乐鑫 ESP-SR 中的离线唤醒词模型（keyword spotting，本地神经网络推理），无需联网 |
 | XOR 校验帧 | 给每句话末尾加个「指纹」，收方重算一遍对不上就丢掉 | 项目统一串口帧 `$<CMD>[,<ARG>...]*<CK>\r\n`，CK = payload 各**字节**逐字节异或、2 位大写 HEX（真源 `Core/Src/uart_protocol.c`） |
 
-**⚠️ 跨语言坑（完整五段式见 `docs/排障记录-LLM.md` 第 2 条）**：XOR 定义在**字节序列**上，中文是 UTF-8 多字节。Python 侧必须先 `.encode("utf-8")` 再逐字节 XOR；若按 `ord(ch)` 逐字符算，与 C 固件 `(uint8_t)` 对不齐，将来真接板子会被全判 `ERR,1`。
+**⚠️ 跨语言坑（完整五段式见 `docs/排障记录-服务端与IoT.md`「三、LLM 意图解析层」第 2 条）**：XOR 定义在**字节序列**上，中文是 UTF-8 多字节。Python 侧必须先 `.encode("utf-8")` 再逐字节 XOR；若按 `ord(ch)` 逐字符算，与 C 固件 `(uint8_t)` 对不齐，将来真接板子会被全判 `ERR,1`。
 
 ## 二、这块板在系统里的位置
 
@@ -42,7 +42,7 @@ ESP32-S3 只做**最前端一件事：把人说的话变成一句文本**，再�
 **当前实现到哪一步**：鲲鹏侧已能把「一句文本」翻成结构化指令（`kunpeng/llm/intent_parser.py`），收帧服务 `kunpeng/robot/voice_gateway.py` **11-14 16:40 已上板 `--apply` 实机验收四层硬判据全绿**（`source` 仍标 `mock`；ESP32 已接入并发链路自检帧）。
 ESP32 侧 11-14 晚补上了 **Wi-Fi TCP 上行层**（`tcp_client.c/.h` + `main.c` 自检帧改 `$ESTOP/$RESUME` 纯 ASCII 快速通道）：
 本机实证 C 侧封帧与 Python 侧逐字节一致、真网关应答正确（`PASS=24 FAIL=0`），整机 build 在 PC 上已通过（结论见清单）。
-✅ **已上板实机联调（旧网段 192.168.4.x）**：ESP32 已把 `$ESTOP/$RESUME` 帧发到鲲鹏并收到 `$OK,ESTOP*75` / `$OK,RESUMED*75`；改为唯一网段 `192.168.77.x` 后待复验；
+✅ **已上板实机联调（旧网段 192.168.4.x）**：ESP32 已把 `$ESTOP/$RESUME` 帧发到鲲鹏并收到 `$OK,ESTOP*75` / `$OK,RESUMED*75`；改为唯一网段 `192.168.77.x` 后已于 11-21 复验（TCP 9000 往返 `$OK`、9001 音频 10s/320000B）；
 **唤醒 / ASR / 语音→动作序列仍无代码**，发的只是写死的链路自检帧，不是「说话控制机械臂」。
 
 ## 三、硬件清单（分两组，别混）
@@ -74,11 +74,11 @@ ESP32 侧 11-14 晚补上了 **Wi-Fi TCP 上行层**（`tcp_client.c/.h` + `main
 
 | 步骤 | 做什么 | 状态 | 关键点 |
 |---|---|---|---|
-| 1 | ESP-IDF 工程骨架：`idf.py` 建工程、串口打印 + Wi-Fi SoftAP 热点 | 🔶 **骨架已落盘（14 个文件，含 `tcp_client.c/.h` TCP 上行层与 `audio_tx.c/.h` 音频上行）**；`protocol.c` 本机 gcc 编译 + S2 实机锚点帧反查通过；**11-14 晚 PC 上整机 `idf.py build` 已通过**（`Project build complete` / `BUILD_RC=0` / 产物齐全，回读见 `docs/明日回教室-ESP32照跑清单.md` 第一节）**；**已烧录实机验证（SoftAP/TCP 9000/采音）** | ✅ PC 已装 ESP-IDF v5.5.5（`D:\ESP32\Espressif`），须从 **ESP-IDF PowerShell 快捷方式**启动（Git Bash 会被拒）；工程须拷到 ASCII 路径；先确认 CH343 下载电路正常 |
+| 1 | ESP-IDF 工程骨架：`idf.py` 建工程、串口打印 + Wi-Fi SoftAP 热点 | 🔶 **骨架已落盘（14 个文件，含 `tcp_client.c/.h` TCP 上行层与 `audio_tx.c/.h` 音频上行）**；`protocol.c` 本机 gcc 编译 + S2 实机锚点帧反查通过；**11-14 晚 PC 上整机 `idf.py build` 已通过**（`Project build complete` / `BUILD_RC=0` / 产物齐全，回读见 `docs/固件与ESP32开发.md`「一、ESP-IDF 环境与首次 build」）**；**已烧录实机验证（SoftAP/TCP 9000/采音）** | ✅ PC 已装 ESP-IDF v5.5.5（`D:\ESP32\Espressif`），须从 **ESP-IDF PowerShell 快捷方式**启动（Git Bash 会被拒）；工程须拷到 ASCII 路径；先确认 CH343 下载电路正常 |
 | 2 | INMP441 采音，I2S0 读原始 PCM，串口打印波形 | 🔶 驱动骨架已落盘（`i2s_std` 新 API），**已实机验证采到非零 PCM** | 先验证麦克风有数据，再谈识别；读出全 0 先查 L/R 引脚（接 GND = 左时隙） |
 | 3 | ESP-SR / WakeNet 离线唤醒词 | 📋 无代码 | 模型放 Flash/PSRAM，`sdkconfig` 开 Octal PSRAM |
 | 4 | 唤醒后录音 → 在线 ASR 或本地命令词 | 📋 无代码 | 在线需 Wi-Fi + API Key |
-| 5 | 封好的帧 → Wi-Fi TCP 发鲲鹏收帧网关 | 🔶 **有代码未实机**：`tcp_client.c/.h` 已落盘、`main.c` 发 `$ESTOP/$RESUME` 自检帧；本机真网关实证 `PASS=24 FAIL=0`；**已实机（TCP 9000 往返 $OK）** | **逐字节** XOR；中文帧用 C 八进制字节串写死（CK `61`）且默认关闭；鲲鹏网关须 `--host 0.0.0.0`；帧格式**语法层已对齐、语义层待明天实机对齐** |
+| 5 | 封好的帧 → Wi-Fi TCP 发鲲鹏收帧网关 | ✅ **链路已实机**：`tcp_client.c/.h` 已落盘、`main.c` 发 `$ESTOP/$RESUME` 自检帧；本机真网关实证 `PASS=24 FAIL=0`；TCP 9000 往返 `$OK`、9001 音频 10s/320000B | **逐字节** XOR；中文帧用 C 八进制字节串写死（CK `61`）且默认关闭；鲲鹏网关须 `--host 0.0.0.0`；帧格式**语法层已对齐、语义层待明天实机对齐** |
 | 6 | MAX98357A 回 TTS 提示音 | 📋 无代码 | I2S1 TX |
 
 ## 五、和现有代码的对接点
@@ -106,9 +106,9 @@ esp32/
     └── protocol.c / .h        ← 统一帧 XOR 封包（与 STM32 对齐；只封帧，发送交给 tcp_client.c）
 ```
 
-> 排障记录统一放工程根 `docs/排障记录-ESP32.md`（与 S3b / IoT / LLM 三个模块一致，个人复习材料不进 Git）。
-> 🔴 **代码已落盘 ≠ 可用**：这些文件在 PC 上跑过本机实证与整机 build（结论见清单），但**已烧录并实机验证（SoftAP/TCP 9000/采音）**。
-> 明天照 `docs/明日回教室-ESP32照跑清单.md` 跑完四层硬判据，才能把「链路」写成已验证；之后才逐步填 WakeNet / ASR。
+> 排障记录统一放工程根：固件与 ESP32 在 `docs/排障记录-固件与ESP32.md`，语音网关 / IoT / LLM 三块在 `docs/排障记录-服务端与IoT.md`（个人复习材料不进 Git）。
+> 🔴 **代码已落盘 ≠ 全部可用**：这些文件在 PC 上跑过本机实证与整机 build，且已烧录实机验证（SoftAP/TCP 9000/采音）；但唤醒 / ASR / 语音→动作仍**无代码**。
+> 四层硬判据与失败分流见 `docs/固件与ESP32开发.md`「四、照跑清单」；已验证的只限 9000/9001 链路，WakeNet / ASR 仍未接。
 
 ## 七、诚实边界（🔴 面试不能越线）
 
@@ -172,7 +172,7 @@ esp32/
 > PC 上已有完整 **ESP-IDF v5.5.5** 在 **`D:\ESP32\Espressif`**（EIM / Espressif-IDE 风格安装，纯 ASCII 路径、符合官方限制）。
 > 旧记录「本机没有 `idf.py`」只指 **Git Bash 的 PATH 里没有**；且实测 Git Bash 里跑 `idf.py` 会被官方拒 `MSys/Mingw is no longer supported`
 > ⇒ **必须从开始菜单「ESP-IDF 5.5 PowerShell」快捷方式启动**（或按指引里的 `Initialize-Idf.ps1 -IdfId` 手动初始化）。
-> 完整环境核对 / 启动 / build 指令 → **`docs/ESP-IDF安装与首次build指引.md`**。
+> 完整环境核对 / 启动 / build 指令 → **`docs/固件与ESP32开发.md`「一、ESP-IDF 环境与首次 build」**。
 > 🔴 ESP-IDF 装在 **PC**（USB 烧录要摸到板载 CH343 串口），**不装在鲲鹏板**；鲲鹏只跑 `web_control.py` / `voice_gateway.py` 等运行时。
 > 下面命令要在那个快捷方式窗口里跑；助手没有代跑、也没有声称编译 / 烧录成功。
 >
@@ -207,5 +207,5 @@ Set-Location D:\esp\s3_voice; idf.py flash monitor
 > 🔴 **11-14 晚固件已改，判据跟着改**：新固件自检帧是 `$ESTOP*5D` / `$RESUME*19`（纯 ASCII 快速通道），
 > 不再是 `$ASR,mic_ok*50`；烧录后期望看到「本地封帧 0/1」→ `TCP connected` → `网关应答: $OK,ESTOP*75` / `$OK,RESUMED*75`
 > → `中文帧默认关闭（SEND_CN_HOME_FRAME=0）` → 每秒打印的 PCM 采样值。完整四层硬判据与失败分流见
-> **`docs/明日回教室-ESP32照跑清单.md` 第四、五、七节**。
+> **`docs/固件与ESP32开发.md`「四、照跑清单」**（原《明日回教室…》第四、五、七节已并入）。
 > 🔴 看到应答帧只证明「ESP32 ↔ 鲲鹏网关链路通」，**不证明语音控制**：发的还是写死的自检帧、没接 WakeNet / ASR、没让臂动。

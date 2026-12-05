@@ -22,12 +22,12 @@
 
 ## 二、契约（对齐已有规划文档，不另起炉灶）
 
-已有文档里其实写好了形状，本模块直接对齐：
+已有文档里其实写好了形状，本模块直接对齐（标「已删除」的三份仅保留结论，文件不再存在）：
 
-- `{action:"pick", target:"red_cup"}` ← `docs/项目完整流程模拟（A档终态）.md` L24
+- `{action:"pick", target:"red_cup"}` ← 原 `docs/项目完整流程模拟（A档终态）.md` L24（已删除）
 - `{"action":"move_left","dist":10}` ← `kunpeng/docs/A档执行计划.md` L55
-- 「把红色零件放进盒子」→「导航→对准→抓取→放置」动作序列 ← `docs/项目实施方案.md` L72
-- 「语音控制 → 意图解析 → MQTT 下发」← `docs/功能对齐与实现路径（对标幻尔套件）.md` L87
+- 「把红色零件放进盒子」→「导航→对准→抓取→放置」动作序列 ← 原 `docs/项目实施方案.md` L72（已删除）
+- 「语音控制 → 意图解析 → MQTT 下发」← 原 `docs/功能对齐与实现路径（对标幻尔套件）.md` L87（已删除）
 
 落地输出（键集合**固定**，多一个少一个都算破坏契约）：
 
@@ -89,7 +89,7 @@ python3 -m unittest discover -s . -p "test_*.py" -v
 
 - **① 用了什么语法 / 技术栈**：`enum.Enum` 拒收原因、`@dataclasses.dataclass` 结果对象、`str.encode("utf-8")` + 逐字节 XOR、`str.split(",", 1)` 的 `maxsplit`、`argparse`、纯函数分层（`xor_checksum` / `build_frame` / `parse_frame` / `handle_frame`）、标准库 `unittest`；顶层**零第三方依赖**，不 import 串口库、不 import 网络库。
 - **② 为什么这么设计**：① 把「ESP32 未来会怎么发文本」这个**入口契约**先立成可跑的代码，而不是写在文档里悬着 —— 帧格式、校验、命令字、拒收原因都能离线验证；② 复用项目统一帧协议与 `intent_parser` 的现成翻译员，一行解析逻辑都不重复，词表 / 后端只在一处改；③ 用 S2 已实机的 `$PING*10` / `$OK,PONG*3E` 当校验锚点，避免「自己算自己判」的自证循环；④ 纯函数返回「拒收原因」而不抛异常，坏帧不会把将来常驻的串口接收进程带崩；⑤ 网关输出包一层 `{"accepted", "command"}`，**不污染**意图层那 7 个固定键。
-- **③ 不这么写会怎样**：① 若中文按 `ord(ch)` 逐**字符** XOR 而不是按 UTF-8 逐**字节**，算出的 CK 与 C 固件 `(uint8_t)payload[i]` 对不上，将来真接上 ESP32 会 100% 被判 `ERR,1` 校验失败（见 `docs/排障记录-LLM.md` 第 2 条）；② 若 `payload.split(",")` 不写 `maxsplit=1`，识别文本里一个逗号就把一句话切碎；③ 若模块里顺手加个 `publish()` / 串口写，mock 阶段就可能误触发真下发 —— 现在**根本没有下发函数**，边界在代码结构上就锁死；④ 若把帧格式写成「已完成」，简历就会从 📋 越线到 ✅，属虚假陈述。
+- **③ 不这么写会怎样**：① 若中文按 `ord(ch)` 逐**字符** XOR 而不是按 UTF-8 逐**字节**，算出的 CK 与 C 固件 `(uint8_t)payload[i]` 对不上，将来真接上 ESP32 会 100% 被判 `ERR,1` 校验失败（见 `docs/排障记录-服务端与IoT.md`「三、LLM 意图解析层」第 2 条）；② 若 `payload.split(",")` 不写 `maxsplit=1`，识别文本里一个逗号就把一句话切碎；③ 若模块里顺手加个 `publish()` / 串口写，mock 阶段就可能误触发真下发 —— 现在**根本没有下发函数**，边界在代码结构上就锁死；④ 若把帧格式写成「已完成」，简历就会从 📋 越线到 ✅，属虚假陈述。
 
 ### `vlm_decider.py`（阶段 6 / P2，2026-11-11 新增）
 
@@ -120,7 +120,7 @@ python3 -m unittest discover -s . -p "test_*.py" -v
 | 6 P2→P1 串联 | 决策的 `params.center` → `web_control` 的 `/api/ik/eye/solve` → `action_primitives.pick()` | 📋 待真模型跑通后做 |
 | 6 P3 闭环 | 执行后重新 `/observe` → 问 VLM「原来的物体还在吗」→ 在则换抓取点重试 | 📋 纯规划 |
 | 3 ESP32-S3 语音 | ASR 文本按 `$ASR,<文本>*<CK>\r\n` 发鲲鹏 → `text_gateway.parse_frame()` → `parse_intent()` | 🔶 成品板已到、离线网关已跑通；**未接真串口 / 未下发** |
-| **2 鲲鹏侧收帧服务（11-14 B 项）** | `../robot/voice_gateway.py`：TCP `:9000` 收帧 → 复用本模块 `parse_frame` / `parse_intent` → **本地仲裁白名单** → `/api/cmd` 下发固件原生 `ARM,HOME/ARM,STOP/ARM,RESUME` | ✅ **阶段 2 网关链路 11-14 16:40 已上板实机验证**（**38 项本机 unittest 全绿** + 四层硬判据全绿，记录见 `docs/上板验收-语音网关阶段2.md`）；🔴 ESP32 已接入（发 `$ESTOP/$RESUME` 自检帧，进 STM32 前需改写成 `$ARM,STOP/$ARM,RESUME`）、`$ASR` 帧草案未对齐（语音入口整体仍 🔶）；默认 dry-run、只授权三个无参数命令字；排障见 `docs/排障记录-语音网关.md` |
+| **2 鲲鹏侧收帧服务（11-14 B 项）** | `../robot/voice_gateway.py`：TCP `:9000` 收帧 → 复用本模块 `parse_frame` / `parse_intent` → **本地仲裁白名单** → `/api/cmd` 下发固件原生 `ARM,HOME/ARM,STOP/ARM,RESUME` | ✅ **阶段 2 网关链路 11-14 16:40 已上板实机验证**（**38 项本机 unittest 全绿** + 四层硬判据全绿，记录见 `docs/KunPeng部署与语音网关上板验收.md`「二、阶段 2 上板验收」）；🔴 ESP32 已烧录实机（TCP 9000 自检帧 + 9001 音频 10s/320000B），进 STM32 前需改写成 `$ARM,STOP/$ARM,RESUME`；`$ASR` 语义层未对齐、语音识别未接（整体仍 🔶）；默认 dry-run、只授权三个无参数命令字；排障见 `docs/排障记录-服务端与IoT.md`「一、鲲鹏侧语音入口网关」 |
 | 4 端到端闭环 | 结构化指令 → 鲲鹏决策 → `/api/ik/solve` 或 `$ARM,POS` → STM32 | 📋 纯规划 |
 | 1.2 IoT | 指令可经 MQTT 下发（复用 `device/<id>/telemetry` 之外的命令主题） | 📋 纯规划 |
 

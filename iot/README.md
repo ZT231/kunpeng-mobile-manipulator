@@ -25,7 +25,7 @@
 > 15:32 复核 15s 内 `records_in` +3 而 `exceptions_total` 不涨，是**稳态写入**不是瞬时侥幸。
 > ⚠️ 这仍是**板内可观测性闭环**（曲线是臂静止在初始位的六条平线），
 > **不是云端 IoT、不是自动抓取、不是闭环控制**；1.2 只增可观测性、不增抓取能力。
-> 八连修排障链与四次错误假设证伪见 `docs/排障记录-IoT.md` 第 5~11 条。
+> 八连修排障链与四次错误假设证伪见 `docs/排障记录-服务端与IoT.md（二、IoT 遥测阶段）` 第 5~11 条。
 
 ### 概念（大白话 + 规范定义）
 - **MQTT**：设备把消息贴到「主题」上，订阅这个主题的人就收到；规范定义是 MQTT 3.1.1 / 5.0，
@@ -201,7 +201,7 @@ cd ~/iot && python3 telemetry_bridge.py --broker 127.0.0.1 --port 1883 --topic d
 
 ## 4. 排障
 
-> 完整五段式（现象 → 排查 → 根因 → 解决 → 面试说辞）见 `docs/排障记录-IoT.md` 第 5~11 条，这里只放速查。
+> 完整五段式（现象 → 排查 → 根因 → 解决 → 面试说辞）见 `docs/排障记录-服务端与IoT.md（二、IoT 遥测阶段）` 第 5~11 条，这里只放速查。
 
 1. **容器 `Exited (1)`，日志首行 `Failed to create thread: Operation not permitted (1)`**
    = Docker 19.03 seccomp 不含 `clone3` 与 glibc >= 2.34 冲突（EMQX 阶段 1.1 实证）。
@@ -384,7 +384,7 @@ A2. 在 `docker-compose.yml` 末尾加 Telegraf 服务（**同样要带 `securit
 
 > 📋 2026-11-15 傍晚宿舍无硬件，先把「字段契约 + 板侧适配层 + eKuiper 规则文本」写掉。
 > 大白话：定好 ESP32 该往 MQTT 发哪几个数、脏数据怎么挡、什么情况要告警，
-> 但**不连任何服务、不动板上已实机的四容器**。完整说明 → `docs/IoT-ESP32遥测与eKuiper告警草案.md`。
+> 但**不连任何服务、不动板上已实机的四容器**。完整说明 → `docs/KunPeng部署与语音网关上板验收.md`（eKuiper 草案节）。
 
 - **① 用了什么语法 / 技术栈**：`argparse`（含 `--dry-run` / `--publish` 互斥优先级）、
   纯函数 `build_payload()` / `is_publishable()` / `is_heartbeat_stale()` / `build_alert()` 分层、

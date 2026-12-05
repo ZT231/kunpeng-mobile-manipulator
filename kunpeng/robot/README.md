@@ -72,8 +72,10 @@ python3 -m orbbec.cli snap --out ./gemini_snap
 1. **J3 不许贴死限位（≤820）**：目标 826 会压到硬限位（实际落 827），连杆变形让刚性 FK 失效，
    那几站单独就能把留一误差从 2.9mm 拉到 5.2mm。网页现在遇到 J3>820 直接拒绝下发，
    并给出「换成多少度 tilt 能到」。
-2. **取帧先冲缓冲（UVC 路径）**：V4L2 忽略 `CAP_PROP_BUFFERSIZE`，不冲帧会拿到上一站的旧画面。
-   SDK 路径不存在这个问题（`read(drop_stale=…)`），但 UVC 兜底时仍然要冲。
+2. **取帧先冲缓冲**：臂一次走位 4~7 秒，不冲帧会拿到上一站的旧画面。
+   🔴 别指望 SDK 的 `read(drop_stale=…)`：它内部 `wait_for_frames(1)` 只等 1ms，
+   30fps 下等不到帧就 break，等于没丢。`handeye_collect.Cam.flush()` 是自己连读若干帧。
+   本机没有 `/dev/video*`，取图只有 pyorbbecsdk 一条路，`cv2.VideoCapture(CAP_V4L2)` 打不开。
 3. **只认一套 FK**：`Kinematics.fk_positions`（原点=爪尖、x=工具轴、含 wrist_ecc）。
    用 `arm_ik.forward_pose`（原点=腕心、无 ecc）解出来的 X 与消费端不兼容。
 4. **像素必须先换算到内参那一档**：K 是按 1920 存的，推流缩到 960 / 深度 640 时必须按

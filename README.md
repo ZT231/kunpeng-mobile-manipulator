@@ -1,4 +1,4 @@
-# 移动抓取机器人 · STM32F407 底盘固件（FreeRTOS）
+﻿# 移动抓取机器人 · STM32F407 底盘固件（FreeRTOS）
 
 > ⚠️ **代码现状（2026-11-26 更新）**：STM32 固件已完成大清理，彻底移除「固定工位机械臂」的全部旧代码——
 > PCA9685(PWM 舵机) / RC522(RFID) / 电位器(ADC+DMA) / 示教回放 / ACS712(电流) / 安全监控 / I2C1 / ADC1 / DMA。
@@ -7,7 +7,7 @@
 > 以及**已接入工程的机械臂层**：`servo_bus.c/h`（总线舵机帧与个体）+ `arm_robot.c/h`（六轴零位 / 作业邮箱 / `$ARM` 命令），
 > 绑定 **USART3（PB10/PB11，115200 8N1）**——原「预留第三控制源」取消，`wifi.c/h` 已删除，USART3 只做阻塞收发、不进协议栈。
 > `.ioc` 已同步移除 I2C1/ADC1/DMA。
-> 下文提及 RFID/示教/电流/手眼标定的内容均为**历史记录**（代码已删），仅作面试参考。
+> 下文提及 RFID/示教/电流 的内容多为**历史记录**（代码已删）；手眼标定已于 2026-12-02 按现行零位重标（见 `kunpeng/docs/机械臂-手眼标定-现行方案.md`），旧数据仍作废。
 
 基于 STM32F407VET6 的移动底盘 + 三路串口协议固件，配合 KunPeng Pro（openEuler）边缘端与 ESP32-S3 语音入口，
 构建「云-边-端移动操作平台」的底层执行单元。
@@ -46,11 +46,11 @@
 - **串口协议**：USART1（PA9/PA10，115200 8N1）自定义帧 `$<CMD>[,<ARG>...]*<CK>\r\n`（XOR 校验、2 位大写 HEX），
   命令集 `PING / LOG / PROTO:NC|VER / STOP / CAR:VEL|STOP|ODOM|RESET|RAW|WHEEL|ENC|GAIN|CLRFAULT`，
   以及机械臂 `ARM:POS / J / JD / HOME / STOP / RESUME / READ / TEMP / VIN / CLRFAULT`
-  （`JD` 是拖动专用：不验证、只在同轴在途时覆盖目标，换滑杆跟手；其余运动命令都是「回读验证后才回帧」）。
+  （`JD` 是拖动跟随：只登记目标、不验证，运动由固件按 20ms 节拍限速生成；其余运动命令都是「回读验证后才回帧」）。
 - **机械臂（六轴总线舵机）**：`servo_bus.c`（幻尔/Lobot 帧、位置/温度/电压回读、软限位、J5 背隙补偿）+
   `arm_robot.c`（六轴零位 475/514/289/677/465/681、作业邮箱、ArmTask 10ms 轮询）；串口 **USART3 PB10/PB11**
   经 Waveshare Bus Servo Adapter (A) 接单线总线，115200 8N1。
-  ⚠️ 2026-12-01 拆臂换齿位后重标零位，余量已挪到伸展侧（J3 前伸余 701 单位≈168°、J4 前倾余 667 单位≈160°）；
+  ⚠️ 2026-12-01 拆臂换齿位后重标零位，余量已挪到伸展侧（J3 前伸余 651 单位≈156.2°，上限 940；J4 前倾余 667 单位≈160°）；
   换齿位前那套「舵机内部角度偏差」方案已证伪废弃（CMD 17 断电不保存），J1~J4 与 J6 偏差均为 0，
   J5 保留一枚历史 −10（只影响舵机内部角度，不参与 `$ARM,POS` 指令与 `$ARM,READ` 回读的数值对应，对零位复现与 IK 无影响），
   详见 `docs/舵机零点与行程说明.md`。
@@ -64,7 +64,7 @@
   点画面取点 → 眼在手定位 → `ArmIK` 解六路位置 → `$ARM,POS` 下发 → `$ARM,READ` 回读；
   标定参数常驻面板 + 浏览器本地预设（保存 / 切换 / 删除）。
   🔶 协议层已于 2026-11-26 整体迁到总线舵机 `$ARM`（纯软件层已验证：py_compile + 离线
-  自测全绿）；**实机（装车后）复验未做**，手眼 X 需用 Orbbec Gemini E 重标。
+  自测全绿）；**实机（装车后）复验未做**；手眼 X 已于 2026-12-02 按现行零位重标（`handeye_X.json` `valid:true/OK`）。
 - **板内 IoT 可观测性闭环（1.2b）**：`iot/` 真实串口遥测 → MQTT → EMQX → eKuiper → InfluxDB → Grafana，
   四容器板上跑通、Grafana 六路 `j1~j6` 曲线已出（16:07 `records_in=records_out=59` / `exceptions=0`）；
   `deploy.sh` 动态重绑 firewalld trusted zone、`telemetry_bridge.py` 发布端拦 null 点；收口 `e6cd194`。
@@ -137,7 +137,7 @@
 | # | 支柱 | 载体 | 职责 | 代码位置 | 当前状态 |
 |---|---|---|---|---|---|
 | **①** | **视觉引导执行**（端 + 边） | STM32F407VET6 + KunPeng Pro | 网页点选 / 眼在手定位 → `ArmIK` 解六路位置 → `$ARM,POS` → `servo_bus` 总线舵机 → `$ARM,READ` 回读 | `Core/`、`kunpeng/robot`、`kunpeng/vision`、`kunpeng/web` | 🔶 旧 PWM 链 ✅（历史实证）；2026-11-26 换总线舵机 + `$ARM` 协议后**仅离线自测全绿**，装车实机复验待做；旧 1.091 径向系数已作废 |
-| **②** | **语音入口** | **ESP32-S3**（成品板 N16R8）+ 鲲鹏侧收帧服务 | WakeNet 唤醒 + 命令词识别 → 封帧 `$ASR,...*CK` → Wi-Fi 上行鲲鹏 → **本地仲裁 → 固件原生命令字** | `esp32/`、`kunpeng/robot/voice_gateway.py` | 🔶 **P0 核心，整体进行中**：IDF 骨架 **14 文件**（11-14 晚补 `tcp_client.c/.h` Wi-Fi TCP 上行 + 自检帧改纯 ASCII 快速通道，11-21 再补 `audio_tx.c/.h` PCM 上行），本机帧/网关实证 `PASS=24 FAIL=0`、PC 上整机 `set-target`（rc=0）+ `idf.py build` **已通过**（`BUILD_RC=0` / `Project build complete` / 产物齐全，**证据见 `docs/固件与ESP32开发.md`**）；✅ **已烧录实机验证**（SoftAP/TCP 9000 往返 $OK/采音非零；9001 音频上行待验收）；✅ **B 项阶段 2 鲲鹏侧网关链路 11-14 16:40 已上板实机验证**（38 项单测 + 四层硬判据全绿，见 `docs/KunPeng部署与语音网关上板验收.md`）；唤醒/命令词/ESP32 遥测仍无代码 |
+| **②** | **语音入口** | **ESP32-S3**（成品板 N16R8）+ 鲲鹏侧收帧服务 | WakeNet 唤醒 + 命令词识别 → 封帧 `$ASR,...*CK` → Wi-Fi 上行鲲鹏 → **本地仲裁 → 固件原生命令字** | `esp32/`、`kunpeng/robot/voice_gateway.py` | 🔶 **P0 核心，整体进行中**：IDF 骨架 **14 文件**（11-14 晚补 `tcp_client.c/.h` Wi-Fi TCP 上行 + 自检帧改纯 ASCII 快速通道，11-21 再补 `audio_tx.c/.h` PCM 上行），本机帧/网关实证 `PASS=24 FAIL=0`、PC 上整机 `set-target`（rc=0）+ `idf.py build` **已通过**（`BUILD_RC=0` / `Project build complete` / 产物齐全，**证据见 `docs/固件与ESP32开发.md`**）；✅ **已烧录实机验证**（SoftAP/TCP 9000 往返 $OK/采音非零；9001 音频上行 ✅ 已实机 10s/320000B（11-21））；✅ **B 项阶段 2 鲲鹏侧网关链路 11-14 16:40 已上板实机验证**（38 项单测 + 四层硬判据全绿，见 `docs/KunPeng部署与语音网关上板验收.md`）；唤醒/命令词/ESP32 遥测仍无代码 |
 | **③** | **可观测性闭环** | KunPeng Pro（板内四容器） | 节点遥测 → MQTT → EMQX → eKuiper → InfluxDB → Grafana | `iot/` | ✅ 板内已实证：16:07 `records_in=records_out=59` / `exceptions=0`、Grafana 六路 `j1~j6` 曲线；🔶 **尚未覆盖 ESP32 节点、无告警规则** |
 
 **目标主流程（三支柱联动，🔶 差最后一段）**：
@@ -162,12 +162,12 @@ ESP32-S3 听语音 → 鲲鹏意图解析 + `ArmIK` 算 6 路脉宽 → 串口 `
 |---|---|
 | STM32 固件（底盘 + 协议） | ✅ Rebuild 0 Error / 0 Warning（Code=32736 / RO=1284 / RW=304 / ZI=21360）；机械臂 `$ARM,*` 已实机（2026-12-01 19:21 烧录，`$ARM,READ` 回 473/514/289/677/465/678），底盘 `PING`、`$CAR/$ODOM` 等**尚未实机验证** |
 | 鲲鹏 YOLOv8 识别 + MJPEG 推流 | ✅ 板上实测约 26.6 FPS（B 抽帧推理 + C V4L2/MJPG 采集优化后） |
-| 鲲鹏网页控制台 + 点选抓取 | 🔶 协议层已迁 `$ARM`（离线自测全绿）；**装车后实机复验未做**，手眼 X 待用深度相机重标 |
+| 鲲鹏网页控制台 + 点选抓取 | 🔶 协议层已迁 `$ARM`（离线自测全绿）；**装车后实机复验未做**；手眼 X 已于 2026-12-02 重标（`valid:true/OK`） |
 | **支柱③** `iot/` 可观测性闭环（历史） | 🔶 旧六舵机遥测链路曾跑通（四容器 + Grafana `j1~j6` 曲线）；机械臂已用总线舵机重建、`$ARM,READ/TEMP/VIN` 能读六轴，但 `iot/` 的遥测源仍指向已删除的 PWM 链路，要接上得改成 `$ARM,TEMP/VIN` 或底盘 `$CAR,ODOM/WHEEL`；ESP32 节点、eKuiper 告警仍未接 |
-| 手眼标定（眼在手，AX=XB） | 🔶 **历史能力且数据已失效**（曾用 12 组姿态实标，解出的 `\|t\|` 与腕长 L3 量级吻合）；那批数据采自旧零位，2026-12-01 两次换齿位后外参作废，须按 `kunpeng/docs/机械臂-手眼标定-现行方案.md` 换 ChArUco 板重跑 |
+| 手眼标定（眼在手，AX=XB） | 🔶 **2026-12-02 已按现行零位重标**：ChArUco 9×6/20mm、Park-Martin 闭式解；**板端** `/root/kunpeng_vision/handeye_X.json` 已逐值核对为 **r3 定稿**（`n_samples=18`、X=(-11.77, 0.58, 3.39)cm、holdout 2.08/3.55mm、`valid:true/OK`）；旧 12 组 / `resid 1.60mm`（GF100+旧零位）作废。✅ 本地仓库副本已同步为同一份；11 站旧版备份 `kunpeng/robot/handeye_X.11站-20261202.bak`（仅历史） |
 | 蓝牙 / WiFi / RFID 多通道、示教回放 | 🔶 旧项目源码已有，当前工程未重新实机复验（RC522 当前未接） |
 | `kunpeng/llm/` 意图解析 + 离线文本入口网关 + **VLM 决策层** | 🔶 `intent_parser.py` + `text_gateway.py`，44 项 unittest 全绿；🆕 `vlm_decider.py`（阶段 6 / P2）8 组自测过 —— **模型只选编号、不输出坐标**，越界编号拒绝执行。**均只输出决策、不下发**、未接真模型 / 未接主链路；`$ASR` 帧是建议草案 |
-| **支柱②** ESP32-S3 语音入口 | 🔶 **P0 核心在办**：IDF 骨架 **14 文件**（11-14 晚补 `tcp_client.c/.h` Wi-Fi TCP 上行层、`main.c` 自检帧改 `$ESTOP/$RESUME`、中文帧 `SEND_CN_HOME_FRAME=0` 闸门；11-21 再补 `audio_tx.c/.h` PCM 上行），本机帧/网关语义实证 **`PASS=24 FAIL=0`**、PC 上整机 `set-target`（rc=0）+ `idf.py build` **已通过**（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见 `docs/固件与ESP32开发.md`）；✅ **已烧录实机验证**（SoftAP/TCP 9000 往返 $OK/采音非零；9001 音频上行待验收）。待补：WakeNet 唤醒、命令词识别、ESP32 遥测进 EMQX。✅ 硬件就绪（成品板 CH343/N16R8 + INMP441 + MAX98357A + 3W 喇叭）。👉 **11-14 用户重排优先级后本项排第一**，C 侧 `protocol.c` 封帧已与鲲鹏侧逐字节 5/5 一致，路线见 `docs/固件与ESP32开发.md` |
+| **支柱②** ESP32-S3 语音入口 | 🔶 **P0 核心在办**：IDF 骨架 **14 文件**（11-14 晚补 `tcp_client.c/.h` Wi-Fi TCP 上行层、`main.c` 自检帧改 `$ESTOP/$RESUME`、中文帧 `SEND_CN_HOME_FRAME=0` 闸门；11-21 再补 `audio_tx.c/.h` PCM 上行），本机帧/网关语义实证 **`PASS=24 FAIL=0`**、PC 上整机 `set-target`（rc=0）+ `idf.py build` **已通过**（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见 `docs/固件与ESP32开发.md`）；✅ **已烧录实机验证**（SoftAP/TCP 9000 往返 $OK/采音非零；9001 音频上行 ✅ 已实机 10s/320000B（11-21））。待补：WakeNet 唤醒、命令词识别、ESP32 遥测进 EMQX。✅ 硬件就绪（成品板 CH343/N16R8 + INMP441 + MAX98357A + 3W 喇叭）。👉 **11-14 用户重排优先级后本项排第一**，C 侧 `protocol.c` 封帧已与鲲鹏侧逐字节 5/5 一致，路线见 `docs/固件与ESP32开发.md` |
 | **支柱② 鲲鹏侧收帧服务（B 项 / 阶段 2）** | ✅ **11-14 16:40 上板 `--apply` 实机验收通过**：`kunpeng/robot/voice_gateway.py` 已落盘 + **38 项 unittest 全绿** + 四层硬判据全绿（假帧驱动臂回初始位、`PICK` 被拒、急停冻结/恢复）；独立进程不改 `web_control.py`、不直连串口，只经 `/api/cmd` 下发固件原生 `HOME/STOP/RESUME`；✅ **ESP32 已接入并实机发 `$ESTOP/$RESUME` 自检帧**（TCP 9000 往返 $OK）；🔴 `$ASR` 语义层仍待 ESP-SR 命令词落地后对齐，`source` 恒 `mock`。记录见 `docs/KunPeng部署与语音网关上板验收.md`，排障见 `docs/排障记录-服务端与IoT.md` |
 | 双 STM32 分工、双相机 6D 位姿、LLM 规划、OTA、云端 IoT、数字孪生 | 📋 纯规划，**无代码** |
 
@@ -205,7 +205,7 @@ RoboticArm_Kunpeng/
 │   │   ├── arm_ik.py            逆/正运动学（ArmIK）
 │   │   ├── arm_params.json      舵机标定表
 │   │   ├── arm_host.py          旧 PWM 时代串口发帧上位机（$JOINT/$MOVE/$STATE）——已废弃，仅留作对照
-│   │   ├── handeye_calib.py     ✅ 手眼标定（AX=XB）：已实标 resid 1.60mm；A+ 点选链路待实测
+│   │   ├── handeye_calib.py     🔶 手眼标定（AX=XB）：2026-12-02 已重标（板端/本地均 18 站 r3，已逐值核对；11 站旧版备份 handeye_X.11站-20261202.bak）；A+ 点选链路待实测
 │   │   ├── eye_check.py         🆕 眼在手点选自检：固定棋盘 + 换姿态，看算出的坐标重不重合
 │   │   ├── action_primitives.py 🆕 动作原语：pick/place/home，每步回读关节角确认到位（🔶 离线全绿，未真机跑）
 │   │   ├── test_action_primitives.py 🆕 动作原语回归测试：假 Flask 模拟斜坡/拒收/卡死/未确认
@@ -341,16 +341,16 @@ python3 kunpeng/robot/handeye_calib.py solve --samples samples.json --out handey
 **模块 E：`kunpeng/robot/voice_gateway.py`（鲲鹏侧语音入口网关，B 项 / 阶段 2，2026-11-14）**
 
 - **① 用了什么语法**：`sys.path.insert` 跨目录复用 `../llm/` 的解析器与 XOR；`enum.Enum` + `@dataclasses.dataclass` 把仲裁判决与结果关进固定集合（`set_estop` 三态让仲裁器保持**纯函数**）；`socketserver.ThreadingTCPServer` + `StreamRequestHandler` + `threading.Lock` 保护跨连接急停标志；`urllib.request` 调 `/api/cmd`；`argparse --apply` 显式开关；纯函数 `normalize_frame()` 还原 shell 字面量 `\r\n`；**11-14 加固**：`_emit()`（`sys.stdout.reconfigure` + `backslashreplace` 兜底）做 locale 无关输出、`_FrameHandler` **先发应答后打日志**，`_match_resume()` / `_match_estop()` 两个纯函数消除短词表子串歧义。
-- **② 为什么这么设计**：做**独立进程**，不改已实机验收的 `web_control.py`、不直连串口（串口由它独占，第二个进程会抢帧），只通过 HTTP 调它已有的 `/api/cmd` ⇒ 删掉即完整回滚。**本地仲裁器白名单只授权 `ARM,HOME` / `ARM,STOP` / `ARM,RESUME`** 三个固件原生无参数命令字，从根上不需要软限位裁剪 / `to_pulses()` 反解 / `SAG_DZ` 净空折算；`PICK/PLACE/MOVE_*` 拒、`LOOK` 为 NOOP，落实「LLM 只提议、本地仲裁器才授权」。**默认 dry-run**，`--apply` 才真下发。急停文本匹配放在意图解析之前，且 `$ESTOP*CK` 走快速通道。规范定义：协议适配层（Gateway / Anti-Corruption Layer）+ 本地仲裁器。
+- **② 为什么这么设计**：做**独立进程**，不改已实机验收的 `web_control.py`、不直连串口（串口由它独占，第二个进程会抢帧），只通过 HTTP 调它已有的 `/api/cmd` ⇒ 删掉即完整回滚。**本地仲裁器白名单只授权 `ARM,HOME` / `ARM,STOP` / `PING`（恢复只解网关自己的冻结，不下发会动的命令）** 三个固件原生无参数命令字，从根上不需要软限位裁剪 / `to_pulses()` 反解 / `SAG_DZ` 净空折算；`PICK/PLACE/MOVE_*` 拒、`LOOK` 为 NOOP，落实「LLM 只提议、本地仲裁器才授权」。**默认 dry-run**，`--apply` 才真下发。急停文本匹配放在意图解析之前，且 `$ESTOP*CK` 走快速通道。规范定义：协议适配层（Gateway / Anti-Corruption Layer）+ 本地仲裁器。
 - **③ 不这么写会怎样**：按路线图原写法下发 `$JOINT` ⇒ 一步踩进脉宽越界 / `to_pulses()` 符号 / 软限位静默夹紧 / 下垂净空折算四个雷区；把归一化塞进底层 `text_gateway.py` ⇒ 牵动它 18 项单测、且纯函数不该替调用方猜格式；多线程急停标志不上锁 ⇒ 并发漏判；只看 `/api/cmd` 的 `ok:true` 不看 `resp` ⇒ 把「写进串口」当成「固件执行成功」；Flask 没起不兜异常 ⇒ 客户端收不到任何应答；**11-14 实测**：板端 `LANG=C` 而输出层假设 UTF-8 ⇒ 中文启动横幅崩服务、`--self-test` rc=1、日志写在应答前把回帧吞掉；短词表裸子串匹配 ⇒ 喊「解除急停」反而再急停一次（均已加固，见 `kunpeng/robot/README.md` G 节与排障第 6、7 条）。
-- ✅ **档位（11-14 16:40 抬，只抬「阶段 2 网关链路」这一条）**：代码 + **38 项本机 unittest 全绿**（含 4 项 ASCII stdout 端到端回归）+ **板端 `--apply` 四层硬判据全绿**（假帧 `$ASR,回初始位*61` → `$OK,HOME*27` → `/api/state` 脉宽回初始位 → 日志 `sent:true` → 肉眼见臂动；记录见 `docs/KunPeng部署与语音网关上板验收.md`）。🔴 **语音入口整体仍 🔶**：`source` 恒 `mock`，没接云端大模型 / ASR（ESP32 已接入但只发链路自检帧）；`$ASR` 帧**语法层**已与 ESP32 本机逐字节对齐、**语义层待 ESP-SR 落地后对齐**；`esp32/` 骨架 11-14 晚已在 PC 上跑通整机 `set-target` + `idf.py build`（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见清单），✅ **11-21 已烧录实机验证**（SoftAP 起、TCP 9000 往返 `$OK`、采音非零；9001 音频上行待验收）；编译通过 ≠ 实机。三行法详解与可粘贴命令见 `kunpeng/robot/README.md` 第十一节 / E、F、G 节，排障见 `docs/排障记录-服务端与IoT.md`（8 条）。
+- ✅ **档位（11-14 16:40 抬，只抬「阶段 2 网关链路」这一条）**：代码 + **38 项本机 unittest 全绿**（含 4 项 ASCII stdout 端到端回归）+ **板端 `--apply` 四层硬判据全绿**（假帧 `$ASR,回初始位*61` → `$OK,HOME*27` → `/api/state` 脉宽回初始位 → 日志 `sent:true` → 肉眼见臂动；记录见 `docs/KunPeng部署与语音网关上板验收.md`）。🔴 **语音入口整体仍 🔶**：`source` 恒 `mock`，没接云端大模型 / ASR（ESP32 已接入但只发链路自检帧）；`$ASR` 帧**语法层**已与 ESP32 本机逐字节对齐、**语义层待 ESP-SR 落地后对齐**；`esp32/` 骨架 11-14 晚已在 PC 上跑通整机 `set-target` + `idf.py build`（`BUILD_RC=0` / `Project build complete` / 产物齐全，证据见清单），✅ **11-21 已烧录实机验证**（SoftAP 起、TCP 9000 往返 `$OK`、采音非零；9001 音频上行 ✅ 已实机 10s/320000B（11-21））；编译通过 ≠ 实机。三行法详解与可粘贴命令见 `kunpeng/robot/README.md` 第十一节 / E、F、G 节，排障见 `docs/排障记录-服务端与IoT.md`（8 条）。
 
 **模块 F：`esp32/main/tcp_client.c/.h` + `main.c`（Wi-Fi TCP 上行层，2026-11-14 晚）**
 
 - **① 用了什么语法**：BSD socket 四件套 `getaddrinfo()` → `socket()` → `connect()` → `send()/recv()/close()`（头由 **lwip** 组件提供，`main/CMakeLists.txt` 的 `REQUIRES` 必须补 `lwip`）；`setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` + `struct timeval` 配超时；`enum` 分级错误码 + `tcp_client_strerror()`；`typedef struct` 做「帧表」把数据与发送逻辑分开；C99 八进制转义 `\ooo` 写死中文 UTF-8 字节串；`#if SEND_CN_HOME_FRAME` 编译期安全闸门；`vTaskDelay(pdMS_TO_TICKS())` 让出 CPU。
 - **② 为什么这么设计**：骨架是「发一句、等一句」短事务 ⇒ **一次一连接**，不维护长连接状态机、最不容易漏关 fd；`recv()` 故意只收 `reply_size-1`，留一格给 `'\0'`；**超时必须设**，否则网关没起时 `recv()` 永久挂着，连 I2S 采音循环都跑不到、看起来像整机死机；网关 IP/端口集中成宏，换网络改一处重 build；中文帧写成字节值而非直接写汉字，避开源码编码差异，与板端 `printf` 八进制兜底、Python `.encode("utf-8")` 三方对齐。
 - **③ 不这么写会怎样**：不补 `REQUIRES lwip` ⇒ 链接期 `undefined reference to getaddrinfo`；不设超时 ⇒ 断网像死机；不 `close()` / `freeaddrinfo()` ⇒ fd 耗尽被误判成「Wi-Fi 掉了」；自检帧若还用 `$ASR,mic_ok*50` / `$ASR,home*63` ⇒ 网关一律 `$ERR,2`（词表只有中文，11-14 实证）；中文帧忘了 `SEND_CN_HOME_FRAME=0`，在 `--apply` 下会**真的让臂回初始位**；网关忘了 `--host 0.0.0.0` ⇒ ESP32 连不上被误判成热点问题。
-- ✅ **链路档位（11-21 实机）**：本机帧/网关语义实证 `PASS=24 FAIL=0`、PC 整机 `idf.py build` 通过；**已烧录实机**——SoftAP 起、TCP 9000 往返 `$OK,ESTOP*75` / `$OK,RESUMED*75`、I2S0 采音非零。🔴 语音识别（ESP-SR 命令词）无代码、9001 音频上行待验收，**语音入口整体仍 🔶**。三行法全文见 `esp32/README.md` 第九节，排障见 `docs/排障记录-固件与ESP32.md` 第 3、4 条。
+- ✅ **链路档位（11-21 实机）**：本机帧/网关语义实证 `PASS=24 FAIL=0`、PC 整机 `idf.py build` 通过；**已烧录实机**——SoftAP 起、TCP 9000 往返 `$OK,ESTOP*75` / `$OK,RESUMED*75`、I2S0 采音非零。🔴 语音识别（ESP-SR 命令词）无代码、9001 音频上行 ✅ 已实机 10s/320000B（11-21），**语音入口整体仍 🔶**。三行法全文见 `esp32/README.md` 第九节，排障见 `docs/排障记录-固件与ESP32.md` 第 3、4 条。
 
 > **精度口径（别写错）**：径向修正补掉的是**定位侧**那 2.98cm 系统偏近；`TIP_BIAS_XY` 补的是**执行侧**爪尖的 0.10/−0.95cm。
 > 两者物理上同源（都是 J2/J3 被重力压下），但作用点不同、必须分开扣。
