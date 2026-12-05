@@ -66,6 +66,65 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
+# 畸变：像素 -> 归一化像点的反解（与 OpenCV 同一模型，纯 numpy，不依赖 cv2）
+# ---------------------------------------------------------------------------
+# 为什么运行端也要做：标定用带畸变的模型解 PnP（handeye_collect 的 DIST），
+# 定位却按纯针孔反投影时，同一个像素会被当成另一条视线 —— 25cm、画面四角约 3.5mm。
+# 做法选「单点迭代反解」而不是「整幅 undistort」：深度图与彩色图是逐像素对齐的，
+# 整幅重采样会破坏这层对应；只把 (u,v) 反解成无畸变归一化坐标，深度值仍取原像素。
+def _dist5(dist):
+    """把 dist 归一成 5 参 [k1,k2,p1,p2,k3]；None/全零返回 None（= 无畸变）。"""
+    if dist is None:
+        return None
+    d = np.asarray(dist, dtype=float).reshape(-1)
+    if d.size == 0:
+        return None
+    if d.size == 4:                      # OpenCV 4 参写法 [k1,k2,p1,p2]
+        d = np.array([d[0], d[1], d[2], d[3], 0.0])
+    elif d.size >= 5:
+        if d.size >= 8 and np.any(d[5:8]):
+            # 本项目设备 k4..k6 全 0（2026-12-03 复读 9 条）；真有值就是有理模型，
+            # 下面的迭代式不成立，宁可报错也不许悄悄截断。
+            raise ValueError("dist 含 k4..k6 非零（有理模型），本模块只实现 5 参多项式模型")
+        d = d[:5]
+    else:
+        raise ValueError("dist 至少 4 个系数（[k1,k2,p1,p2] 或 5 参），实际 %d 个" % d.size)
+    if not np.all(np.isfinite(d)):
+        raise ValueError("dist 里有非有限值：%r" % (d.tolist(),))
+    if not np.any(d):
+        return None
+    return d
+
+
+def undistort_normalized(xd, yd, dist, iters=20):
+    """『带畸变的归一化像点』→『无畸变的归一化像点』，模型与 OpenCV 逐字一致：
+
+        x_d = x·(1 + k1r² + k2r⁴ + k3r⁶) + 2p1xy + p2(r² + 2x²)
+        y_d = y·(1 + k1r² + k2r⁴ + k3r⁶) + p1(r² + 2y²) + 2p2xy
+
+    反解用不动点迭代（OpenCV undistortPoints 同法）：把切向项与径向多项式移到右边反复回代。
+    本项目 |k1| ≈ 0.016，20 次迭代在 r≤1.1 上残差 < 1e-9（归一化单位，约 1e-6 px，见自检 6）。
+    支持标量与数组；dist 为空/全零时原样返回。
+    """
+    d = _dist5(dist)
+    xd = np.asarray(xd, dtype=float)
+    yd = np.asarray(yd, dtype=float)
+    if d is None:
+        return xd.copy(), yd.copy()
+    k1, k2, p1, p2, k3 = d
+    x = xd.copy()
+    y = yd.copy()
+    for _ in range(int(iters)):
+        r2 = x * x + y * y
+        radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        x = (xd - dx) / radial
+        y = (yd - dy) / radial
+    return x, y
+
+
+# ---------------------------------------------------------------------------
 # 基础矩阵工具
 # ---------------------------------------------------------------------------
 def pose_from_rt(R, t):
@@ -313,18 +372,27 @@ class Kinematics:
 # ---------------------------------------------------------------------------
 # 核心：像素 -> 基座系射线 -> 与抓取平面求交
 # ---------------------------------------------------------------------------
-def pixel_to_ray_cam(u, v, K):
-    """像素 (u,v) -> 相机系射线方向（单位向量，z 分量归一化为 1 之前的形式）。
+def pixel_to_ray_cam(u, v, K, dist=None):
+    """像素 (u,v) -> 相机系射线方向（已按 z 分量归一，即 (x/z, y/z, 1)）。
 
     大白话：从相机光心出发，穿过照片上这个点，射出去的那根线。
-    规范定义：d_cam = K^-1 · [u, v, 1]^T（齐次像点反投影），方向留未归一化，
-             便于后面用 λ 缩放求交点；返回的 d 已按 z 分量归一，即 d = (x/z, y/z, 1)。
+    规范定义：先把像素换成归一化像点 (x_d, y_d) = ((u-cx)/fx, (v-cy)/fy)；
+             若给了 dist，再用 undistort_normalized() 反解掉镜头畸变得到 (x, y)；
+             返回 (x, y, 1)，便于后面用 λ 缩放求交点。
+
+    dist 省略/全零时与旧版 K^-1·[u,v,1] 完全等价（无剪切项）；给了 5 参就与标定同一模型。
     """
-    Kinv = np.linalg.inv(np.asarray(K, dtype=float))
-    p = Kinv @ np.array([float(u), float(v), 1.0], dtype=float)
-    if abs(p[2]) < 1e-12:
+    K = np.asarray(K, dtype=float)
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    if not (np.isfinite(fx) and np.isfinite(fy)) or abs(fx) < 1e-12 or abs(fy) < 1e-12:
         raise ValueError("内参矩阵不可逆或 u/v 非法，无法反投影")
-    return p / p[2]
+    xd = (float(u) - float(K[0, 2])) / fx
+    yd = (float(v) - float(K[1, 2])) / fy
+    d5 = _dist5(dist)
+    if d5 is not None:
+        xu, yu = undistort_normalized(xd, yd, d5)
+        xd, yd = float(xu), float(yu)
+    return np.array([xd, yd, 1.0], dtype=float)
 
 
 def ray_plane_intersect(origin, direction, plane_z):
@@ -373,6 +441,8 @@ def depth_at(depth_mm, u, v, patch=9, k_scale=1.0):
     z = sub[ys, xs] / 1000.0
     # 用归一化像素先算方向，再乘深度得到相机系点（不需要内参也能拟合平面方向，
     # 但要把内参带进来才好求值，所以这里用"像素→射线"比例近似，误差在 1/1000 量级）
+    # 畸变故意不在这里反解：px/py 是相对目标像素的切向偏移，patch 半径内畸变对方向的
+    # 影响是二阶小量，远小于深度噪声；需要精确反解的是单点反投影 pixel_to_ray_cam()。
     px = xs + u0 - u
     py = ys + v0 - v
     P = _np.stack([px * z, py * z, z], 1)          # 以焦距为单位的方向×深度
@@ -426,8 +496,14 @@ def object_above_table(depth_mm, calib, kin, positions, K, table_z_cm=0.0,
     if vs.size < 500:
         return []
     z = d[vs, us]
-    P = _np.stack([(us - K[0, 2]) / K[0, 0] * z,
-                   (vs - K[1, 2]) / K[1, 1] * z, z], 1)
+    # 与 localize/localize_with_depth 同一套反投影：先反解畸变，再乘 Z。
+    # 这段当前无调用方（见总表 §16），但留着「纯针孔」就等于埋一个 3.5mm 的坑，故一并改。
+    xd = (us.astype(float) - K[0, 2]) / K[0, 0]
+    yd = (vs.astype(float) - K[1, 2]) / K[1, 1]
+    d5 = _dist5(getattr(calib, "dist", None))
+    if d5 is not None:
+        xd, yd = undistort_normalized(xd, yd, d5)
+    P = _np.stack([xd * z, yd * z, z], 1)
     B = (R @ P.T).T + t
     above = B[:, 2] > (table_z_cm / 100.0 + min_height_cm / 100.0)
     if above.sum() < 200:
@@ -466,8 +542,8 @@ def localize_with_depth(calib, kin, positions, u, v, depth_mm, img_w=640.0):
 
     大白话：射线法要知道"打在桌面的哪一层"，所以得给 plane_z；
            深度相机直接告诉你这一点离相机多远，平面假设就不需要了。
-    规范定义：P_base = T_base_end(q) · X · (d·K_s^-1·[u,v,1])，
-             其中 d 是该像素的深度（m），K_s 是按当前图像宽缩放的 K。
+    规范定义：P_base = T_base_end(q) · X · (d·ray(u,v))，ray 由 pixel_to_ray_cam 按
+             K_s（按当前图像宽度缩放）反投影，**并按 calib.dist 反解畸变**；d 是该像素的深度（m）。
 
     img_w 是传入像素所在图像的宽度：X 与手眼链与分辨率无关，但 K 是按 1920 存的，
     640×360 的深度图必须把 K 缩 1/3 再用（实测 cx/fx 严格按 3 倍吻合，可直接缩）。
@@ -482,7 +558,10 @@ def localize_with_depth(calib, kin, positions, u, v, depth_mm, img_w=640.0):
     K[0, :] *= s
     K[1, :] *= s
     d_m = float(depth_mm) / 1000.0
-    p_cam = np.linalg.inv(K) @ np.array([float(u), float(v), 1.0]) * d_m
+    # 反投影必须与标定同一畸变模型：深度 Z 沿光轴，方向取自「无畸变归一化坐标」。
+    # 不做这一步，四角 25cm 处会偏约 3.5mm（C-02/E-01 的余量）。
+    ray = pixel_to_ray_cam(u, v, K, getattr(calib, "dist", None))
+    p_cam = ray * d_m
     T_be = kin.fk_positions(positions)
     T_be_m = T_be.copy()
     T_be_m[:3, 3] = T_be_m[:3, 3] / 100.0
@@ -540,7 +619,8 @@ class EyeInHandLocalizer:
         if len(positions) != 6:
             raise ValueError("需要 6 路位置，实际收到 %d 个" % len(positions))
 
-        # ① 相机系射线（无量纲方向）。K 按 1920 存，像素来自别的档位时先把 K 缩过去。
+        # ① 相机系射线（z=1 的归一化方向）。K 按 1920 存，像素来自别的档位时先把 K 缩过去；
+        #    畸变随 calib.dist 一起进反投影（与标定同一模型，归一化坐标与分辨率无关）。
         K = np.asarray(self.calib.K, dtype=float)
         w0 = float(np.asarray(self.calib.image_size, dtype=float)[0]) if getattr(self.calib, "image_size", None) else 1920.0
         if img_w and abs(float(img_w) - w0) > 0.5:
@@ -548,7 +628,7 @@ class EyeInHandLocalizer:
             _s = float(img_w) / w0
             K[0, :] *= _s
             K[1, :] *= _s
-        d_cam = pixel_to_ray_cam(u, v, K)
+        d_cam = pixel_to_ray_cam(u, v, K, getattr(self.calib, "dist", None))
 
         # ② 当前构型下末端位姿：用 FK 得 T_base_end（cm）
         T_base_end = self.kin.fk_positions(positions)
@@ -770,6 +850,22 @@ def selftest(verbose=True):
     good = err < 1e-9
     ok_all = ok_all and good
     print("自检 5：T^-1·T 应为单位阵，最大偏差 %.2e  %s" % (err, "PASS" if good else "FAIL"))
+
+    # ---- 6) 畸变往返：按设备真值正向加畸变，再反解，应回到原点 ----
+    # 用 2026-12-03 从 Gemini E 读到的 rgb_distortion（与手眼标定用的 DIST 同一组）。
+    # 判据取归一化单位 1e-9：本项目焦距 1075px，1e-9 归一化 ≈ 1e-6 px，远小于任何像素噪声。
+    d_test = [-0.0158261266, 0.00250924728, 0.000518993998, 0.000478648697, 0.0]
+    xs = np.array([-0.85, -0.5, 0.0, 0.5, 0.85])
+    ys = np.array([-0.45, 0.3, 0.0, -0.3, 0.45])
+    r2 = xs * xs + ys * ys
+    rad = 1.0 + r2 * (d_test[0] + r2 * (d_test[1] + r2 * d_test[4]))
+    xd = xs * rad + 2.0 * d_test[2] * xs * ys + d_test[3] * (r2 + 2.0 * xs * xs)
+    yd = ys * rad + d_test[2] * (r2 + 2.0 * ys * ys) + 2.0 * d_test[3] * xs * ys
+    xu, yu = undistort_normalized(xd, yd, d_test)
+    err_d = float(np.max(np.hypot(xu - xs, yu - ys)))
+    good = err_d < 1e-9
+    ok_all = ok_all and good
+    print("自检 6：畸变往返残差 %.2e（归一化单位）  %s" % (err_d, "PASS" if good else "FAIL"))
 
     print("-" * 56)
     print("结果：%s" % ("全部通过" if ok_all else "存在失败项，逐条看上面的 FAIL"))
