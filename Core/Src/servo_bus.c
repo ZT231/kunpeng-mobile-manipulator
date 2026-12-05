@@ -14,14 +14,14 @@
  *   4) SB_SelfTest(&h, 30000);   // 30s 空载建温度基线
  *   5) 10ms 任务里 SB_Tick10ms(&h)
  *
- * 【温度策略】
- *   <60℃ 100% / 60~70℃ 70% / 70~80℃ 40% / ≥80℃ 锁停
- *   回落 <55℃ 且保持 30s 才能 SB_ClearFault() 复位到 70% 档
+ * 【温度策略】（2026-12-02 起 70 才开始降档）
+ *   <70℃ 100% / 70~74℃ 70% / 75~79℃ 40% / ≥80℃ 锁停
+ *   回差：WARN 退到 65℃、HOT 退到 70℃；锁停后回落 <55℃ 且保持 30s 才能 SB_ClearFault() 复位
  *
  * 【位置安全（J1 HTS-35H 实测）】
  *   无机械限位：0~1000=240° 控制行程；1000~1200 越程余量（真实读数，实测最高 1198）；
  *   越过 ~1200 是轨道缺口，回读变负数（0xFFFF=-1）。驱动层：
- *     命令目标钳到 10~990（SB_POS_SAFE_MIN/MAX）；
+ *     命令目标钳到 10~990（SB_POS_SAFE_MIN/MAX）；J3 另按 SB_J3_POS_MAX=940 收紧，J4 另按 SB_J4_POS_MIN=100 收紧。
  *     回读按有符号 16 位解析，0~1200 可信，负数（缺口）作废、保持上一有效值，
  *     在线状态不受影响（有应答就是在线，缺口不算掉线）。
  *
@@ -359,13 +359,13 @@ static void sb_temp_fsm(SB_Handle *h)
         else if (mx >= SB_T_NORMAL_MAX) h->st = SB_TEMP_WARN;
         break;
     case SB_TEMP_WARN:
-        if (mx >= SB_T_FAULT)     h->st = SB_TEMP_FAULT;
-        else if (mx >= SB_T_HOT)  h->st = SB_TEMP_HOT;
-        else if (mx < SB_T_RECOVER) h->st = SB_TEMP_NORMAL;
+        if (mx >= SB_T_FAULT)          h->st = SB_TEMP_FAULT;
+        else if (mx >= SB_T_HOT)       h->st = SB_TEMP_HOT;
+        else if (mx < SB_T_WARN_EXIT)  h->st = SB_TEMP_NORMAL;
         break;
     case SB_TEMP_HOT:
-        if (mx >= SB_T_FAULT)                 h->st = SB_TEMP_FAULT;
-        else if (mx < (SB_T_NORMAL_MAX - 5U)) h->st = SB_TEMP_WARN;
+        if (mx >= SB_T_FAULT)               h->st = SB_TEMP_FAULT;
+        else if (mx < SB_T_HOT_EXIT)        h->st = SB_TEMP_WARN;
         break;
     case SB_TEMP_FAULT:
         if (mx < SB_T_RECOVER) {
@@ -431,13 +431,19 @@ void SB_Init(SB_Handle *h)
 
     for (i = 0U; i < SB_JOINT_NUM; i++) {
         h->j[i].id = (uint8_t)(i + 1U);
-        h->j[i].pos_min = SB_POS_SAFE_MIN;   /* 无机械限位机种：软限位 10~990 */
-        h->j[i].pos_max = SB_POS_SAFE_MAX;   /* TODO: 新结构到货后按实测再收紧 */
+        h->j[i].pos_min = SB_POS_SAFE_MIN;   /* 通用安全限位 10~990 */
+        h->j[i].pos_max = SB_POS_SAFE_MAX;   /* 新结构到货后按实测再收紧 */
         h->j[i].target = home[i];            /* 上电目标 = 六轴零位 */
         h->j[i].pos = home[i];
         h->j[i].bl_en = 0U;
         h->j[i].bl_dir = 1;
     }
+    /* J3 小臂：2026-12-04 实测前伸堵转，上限从通用 990 收到 940（零位 289 起余 651 单位≈156.2°） */
+    h->j[2].pos_max = SB_J3_POS_MAX;
+
+    /* J4 腕俯仰：支架结构在 <90 时堵转，2026-12-03 实测把下限收到 100 */
+    h->j[3].pos_min = SB_J4_POS_MIN;
+
     /* J6 夹爪：300=全张 / 681=全闭（2026-12-01 换齿位后实测软限位），盖掉上面的通用 10~990 */
     h->j[5].pos_min = SB_J6_POS_MIN;
     h->j[5].pos_max = SB_J6_POS_MAX;
@@ -497,7 +503,7 @@ int SB_ReadID(uint8_t id_on_bus, uint8_t *real_id)
     return SB_OK;
 }
 
-/* 目标钳位（唯一实现）：安全软限位 10~990 优先，再按各轴 pos_min/pos_max（J6=300~681）。
+/* 目标钳位（唯一实现）：安全软限位 10~990 优先，再按各轴 pos_min/pos_max（J3=10~940、J4=100~990、J6=300~681）。
    sb_move_raw / SB_MovePos / SB_ClampPos 都走这里，避免三份钳位逻辑各写一遍后跑偏。 */
 static uint16_t sb_clamp(const SB_Joint *j, uint16_t pos)
 {
@@ -565,9 +571,12 @@ int SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms)
             /* 从上逼近（最终负向）：先走到目标上方 */
             over = pos + SB_BL_OVERSHOOT;
             if (over > SB_POS_SAFE_MAX) over = SB_POS_SAFE_MAX;
+            if (over > j->pos_max) over = j->pos_max;   /* 轴级上限更严时以轴为准（如 J3=940） */
         } else {
             /* 从下逼近（最终正向）：先走到目标下方 */
             over = (pos > SB_BL_OVERSHOOT) ? (uint16_t)(pos - SB_BL_OVERSHOOT) : SB_POS_SAFE_MIN;
+            if (over < j->pos_min) over = j->pos_min;   /* 轴级下限更严时以轴为准（如 J4=100） */
+            if (over < j->pos_min) over = j->pos_min;   /* 轴级下限更严时以轴为准（如 J4=100） */
         }
         r = sb_move_raw(j, over, time_ms);
         if (r != SB_OK) return r;
@@ -614,7 +623,7 @@ int SB_MoveFast(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms)
     if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
     if (h->fault)                    return SB_ERR_FAULT_LOCK;
     /* 钳位/降速折算都在 sb_move_raw 里；这里刻意不走背隙补偿：
-     * 补偿要 HAL_Delay(ms+150) 等越过点到位，拖动 60ms 一发时会把跟手彻底打断。 */
+     * 补偿要 HAL_Delay(ms+150) 等越过点到位，拖动跟随 20ms 一帧会被彻底打断。 */
     return sb_move_raw(&h->j[joint], pos, time_ms);
 }
 
@@ -646,18 +655,10 @@ int SB_MoveStop(SB_Handle *h, uint8_t joint)
     return sb_send(h->j[joint].id, SB_CMD_MOVE_STOP, NULL, 0U);
 }
 
-int SB_MoveResume(SB_Handle *h, uint8_t joint)
-{
-    if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
-    if (h->fault) return SB_ERR_FAULT_LOCK;
-    return sb_send(h->j[joint].id, SB_CMD_MOVE_START, NULL, 0U);
-}
-
-void SB_Quiet(SB_Handle *h, uint16_t ms)
-{
-    if (!h) return;
-    h->quiet_ms = ms;
-}
+/* 这里**故意没有** SB_MoveResume：
+ * CMD 11 (SERVO_MOVE_START) 只负责「执行 CMD 7 预置的动作」，本工程从不下发 CMD 7，
+ * 单独发 CMD 11 是空触发；而且它是写命令、无回包，返回码只能证明「帧发出去了」，
+ * 六轴全掉线也会「成功」。停下来的臂要再动，走 arm_robot.c 的 RESUME：用当前位置重新规划轨迹。 */
 
 void SB_Tick10ms(SB_Handle *h)
 {
@@ -665,16 +666,6 @@ void SB_Tick10ms(SB_Handle *h)
 
     if (!h) return;
     h->tick_ms += 10U;
-
-    /* 拖动静默窗口：这段时间不发起自动轮询，把总线整段让给 $ARM,JD 连发。
-       一轮轮询 12~18 帧、持锁 25~35ms，而拖动是 60ms 一发 —— 每 1 秒就有一次拖动帧
-       被堵在锁后面，舵机在时间轴上收到的新目标一疏一密，肉眼就是「匀速拖、一顿一顿」。
-       静默只掐掉自动轮询；$ARM,READ/TEMP/VIN 是协议任务主动查询，不受影响。
-       注意 tick_ms 照常累加：高温冷却计时与恢复后的周期判断都靠它连续走。 */
-    if (h->quiet_ms > 0U) {
-        h->quiet_ms = (h->quiet_ms > 10U) ? (uint16_t)(h->quiet_ms - 10U) : 0U;
-        return;
-    }
 
     if ((h->tick_ms - h->poll_ms) >= SB_POLL_PERIOD_MS) {
         h->poll_ms = h->tick_ms;
@@ -824,7 +815,15 @@ int SB_ResetAngleOffset(uint8_t id)
 
 int SB_WriteTempLimit(uint8_t id, uint8_t temp_c)
 {
-    uint8_t par = temp_c;
+    uint8_t par;
+    /* 写入是掉电保存的，而且舵机的过温动作是「卸力」——臂会直接掉下来。
+       协议范围 50~100℃，但**绝不能写到本固件锁停点（SB_T_FAULT=80）及以下**：
+       那样内部保护会先于固件接管，在臂还托着重物时撒手。
+       🔴 本工程正常运行从不调用本函数（出厂 85℃ 就是我们要的）；保留它只为换用别的舵机时用。 */
+    if (temp_c < 50U)  temp_c = 50U;
+    if (temp_c > 100U) temp_c = 100U;
+    if (temp_c <= SB_T_FAULT) return SB_ERR_PARAM;
+    par = temp_c;
     return sb_send(id, SB_CMD_TEMP_LIMIT_WRITE, &par, 1U);
 }
 

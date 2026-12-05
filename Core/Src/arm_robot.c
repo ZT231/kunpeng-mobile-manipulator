@@ -6,13 +6,16 @@
  *   但必须带回车换行；规则与错误码见 uart_protocol.c 头注释。
  *   $ARM,POS,<p1>,<p2>,<p3>,<p4>,<p5>,<p6>[,<ms>]  六轴同步移动，位置单位 0~1000，ms 默认 800
  *   $ARM,J,<轴号1~6>,<位置>[,<ms>]                单轴移动（J5 自动走背隙补偿，ms 默认 500）
- *   $ARM,JD,<轴号1~6>,<位置>[,<ms>]               拖动单轴（不验证！只保证目标已投递，ms 默认 200）
+ *   $ARM,JD,<轴号1~6>,<位置>                     拖动跟随：只登记目标，固件按 20ms 节拍限速跟过去（不验证）
  *   $ARM,HOME[,<ms>]                              六轴回零位（475/514/289/677/465/681）
- *   $ARM,STOP                                     六轴原地停（暂停，$ARM,RESUME 继续；运动中发也生效，最坏 ~20ms）
- *   $ARM,RESUME                                   解除 STOP 的暂停
+ *   🔴 POS / HOME 走流式五次多项式轨迹（固件每 20ms 重采样插值点逐帧下发，起停无冲击）；
+ *      ms 是「期望总时长」，速度超限时内部自动延长（回帧仍回请求值），详见 ARM_POS_* 宏。
+ *   $ARM,STOP                                     六轴原地停（运动中发也生效，最坏 ~20ms；停帧发不出去回 ERR,6）
+ *   $ARM,RESUME                                   用当前真实位置重新规划轨迹，走回**最近一次 POS/HOME 的目标**
+ *                                                 （不是「续走原轨迹」——STOP 已把那条作业作废，理由见下方该分支）
  *   $ARM,READ                                     回 $OK,POS,<p1>,...,<p6>
  *   $ARM,TEMP                                     回 $OK,TEMP,<t1>,...,<t6>（℃）
- *   $ARM,VIN                                      回 $OK,VIN,<mv1>,...,<mv6>（mV）
+ *   $ARM,VIN                                      回 $OK,VIN,<mv1>,...,<mv6>（mV，各轴板端输入电压）
  *   $ARM,RAW,<轴号1~6>[,<窗口ms 10~300>]          回 $OK,RAW,id=,n=,tx=,<hex>（原始字节嗅探，排障用）
  *   $ARM,SOFF,<轴号1~6>[,<偏差-125~125>]          读/写该轴舵机内部角度偏差（零位物理修正，掉电保存）
  *   $ARM,CLRFAULT                                 清过温锁停（须温度已回落）
@@ -21,8 +24,8 @@
  *   只有确认舵机真的产生了位移（或本来就已在目标位）才回 OK；否则回真实错误码。
  *   注意 OK 只保证「动了」，不保证「已到位」——判断到位仍要看 $ARM,READ 的读数
  *   （回读在动作后按 ms 等比等待再验：ms+150ms、封顶 3s，长行程也能走完再判）。
- *   唯一的例外是 $ARM,JD（拖动）：它**不做验证**，OK 只代表「目标已并入邮箱」，
- *   拖动收尾必须补一条实名 $ARM,J 才能拿到真实结果 —— 理由见下面 JD 分支的注释。
+ *   唯一的例外是 $ARM,JD（拖动跟随）：它**不做验证、也不是作业**，OK 只代表
+ *   「目标已登记进跟随寄存器」；是否真的动了，仍要看 $ARM,READ 的读数。
  *     $ERR,4 = 作业忙/超时未完成/被 $ARM,STOP 中断
  *     $ERR,5 = 设备故障/过温锁停
  *     $ERR,6 = 舵机总线无应答（离线/线断/供电/转接板接线）
@@ -52,16 +55,15 @@ static SB_Handle s_sb;                 /* 六轴档案（位置/温度/电压/�
  * 握手靠两条序号，不靠「一个 done 标志」：
  *   投递时 s_job_seq++ 并记下本次 seq；ArmTask 收尾写 s_job_ack_seq = 它开始执行时看到的 seq。
  *   协议任务等「ack_seq == 自己的 seq」才算完成。
- * 🔴 为什么必须这样：拖动 $ARM,JD 允许被下一条实名 $ARM,J/POS/HOME 抢占，
- *   抢占时旧作业（DRAG）和它自己的收尾会交叠。若只用一个 done 位，旧作业的收尾
- *   会把 done 置 1，协议任务立刻拿到旧 result 并回 OK —— 新命令根本没执行却报成功。
- *   序号一比，旧 ack 满足不了新 seq，协议任务会继续等到新作业真跑完。
+ *   邮箱同一时刻只放一条作业（或 busy 就拒收），序号在这里的作用是给「本次投递」一个
+ *   不可混淆的身份：收尾时只有 s_job_seq 仍等于自己的 seq 才清 busy，结果/ack/busy 三步
+ *   一次提交；将来若允许排队，旧 ack 也满足不了新 seq，不会把上一条的结果报成这一条。
+ *   （2026-12-02 起 $ARM,JD 不再走邮箱 —— 它只是登记目标，由 arm_jog_run 以 20ms 节拍跟随。）
  */
 typedef enum {
     ARM_JOB_NONE = 0,
     ARM_JOB_MOVE_ALL,
     ARM_JOB_MOVE_ONE,
-    ARM_JOB_DRAG,       /* 拖动：只发目标，不读起点、不 settle、不验证 */
     ARM_JOB_HOME
 } ARM_Job;
 
@@ -72,14 +74,34 @@ static volatile uint16_t s_job_pos[SB_JOINT_NUM];    /* 六轴作业的目标位
 static volatile uint16_t s_job_ms;                   /* 运动时间 */
 
 /* 作业执行结果 + 序号握手（见上面注释）
- * 🔴 seq 必须是 32 位，不能用 uint16：
- *   $ARM,JD 每帧都 +1，拖动 60ms 一发 ≈ 16 次/秒，65536 次 ≈ 68 分钟连续拖动就回绕。
- *   回绕之后 s_job_ack_seq 里留着的旧值可能正好等于新投递的 seq，arm_wait_job 的
- *   「ack_seq != seq」一进循环就不成立，立刻返回**上一次**的 s_job_result ——
- *   可能是个 OK，而这次的舵机根本没验过。32 位后在 16 次/秒下要约 8.5 年才回绕。 */
+ * 🔴 seq 用 32 位、不用 uint16：它是「这一次投递」的身份，回绕以后旧 ack 可能恰好等于
+ *   新投递的 seq，arm_wait_job 的「ack_seq != seq」一进循环就不成立，立刻返回**上一次**
+ *   的 s_job_result —— 可能是个 OK，而这次的舵机根本没验过。32 位在「每条运动命令 +1」
+ *   的量级下永不回绕，不值得为省 2 字节留一个静默假成功的坑。 */
 static volatile uint8_t  s_job_result;               /* ARM_OK / ARM_ERR_xxx */
 static volatile uint32_t s_job_seq;                  /* 每次投递 +1 */
 static volatile uint32_t s_job_ack_seq;              /* ArmTask 已完成的那次投递的 seq */
+
+/* 最近一次 $ARM,POS / $ARM,HOME 的目标（**已钳位**）：$ARM,RESUME 要「回」的就是它。
+ * 🔴 在**投递时**记录，不是执行成功才记 —— 被 $ARM,STOP 打断的那条 POS 也必须留下目标，
+ *    「停了之后按继续」恰恰是最需要它的场景（按成功才记的话，这个场景永远没有目标）。
+ * 🔴 存钳位后的值，与邮箱/下发同一口径，否则 RESUME 会朝超限位置规划、再被钳一次。
+ * 🔴 只在协议任务里读写（ARM_Exec 内，写=POS/HOME 分支、读=RESUME 分支），不需要 volatile/临界区。
+ *    $ARM,J 单轴点动**不**改写它：点动是局部微调，不该改变「整臂上次去了哪」。 */
+static uint16_t s_last_goal[SB_JOINT_NUM];
+static uint8_t  s_last_goal_valid;
+
+/* ── 拖动跟随状态（$ARM,JD）──
+ * 生产者 = ProtocolTask（ARM_Exec 的 JD 分支），消费者 = ArmTask（arm_jog_run）。
+ * 不占作业邮箱：拖动是一段「目标不断更新的连续跟随」，不是一条有始有终的作业。
+ * 写入顺序固定为 目标 → mask → 时间戳，读方看到 mask 置位时目标一定已经是新的。
+ * 🔴 退出时清 mask 必须在临界区里复核时间戳，否则会把「正好在这一刻到达的新帧」吞掉。 */
+static volatile uint16_t s_jog_tgt[SB_JOINT_NUM];   /* 上位机给的目标（已钳位） */
+static volatile uint8_t  s_jog_mask;                /* bit i = 第 i 轴正在跟随 */
+static volatile uint32_t s_jog_stamp;               /* 最后一次收到 JD 的 tick */
+static uint16_t s_jog_cmd[SB_JOINT_NUM];            /* 已经下发的命令位置（只在 ArmTask 写） */
+static uint16_t s_jog_sent[SB_JOINT_NUM];           /* 上一次真的发出去的值（0xFFFF = 本段还没发过） */
+static uint8_t  s_jog_ready;                        /* 本段已从真实位置取过起点 */
 
 /* ── 急停代数（stop generation）──
  * $ARM,STOP 每执行一次 s_stop_gen++；投递作业时把当时的代数存进邮箱（s_job_gen）。
@@ -128,36 +150,64 @@ static osSemaphoreId_t   s_job_sem = NULL;
  * 协议任务冻结太久，固定小超时又会误杀长行程。 */
 #define ARM_JOB_TIMEOUT_BASE_MS   2500U
 
-/* ---- 拖动（$ARM,JD）的速度约束 ----
- * 固定 200ms 是个坑：网页每 60ms 前移一次目标，舵机永远在追一个「还剩 200ms」的点，
- * 实际速度 ≈ 每帧位移 / 60ms —— 手一快就顶到舵机上限，全速冲、冲过头，内部 PID 再往回拉，
- * 肉眼就是「抽一下」。
- * 🔴 只限时间是不够的（2026-11-28 首轮改完现场仍报「每帧全速」）：限的只是「这一段该用多久」，
- *    目标本身一次还跳几百单位，那一段照样是长行程全速跑。
- *    🔴 更关键的是稳态：如果只按「距上次目标」给 ms，舵机因为滞后、每次实际要走
- *    「距当前位置」更远的一段，稳态速度 = 每帧新增目标 / 60ms，会比设定值高一截。
- *    所以必须让「每帧新增目标」和「速度上限」在 60ms 周期上严格对齐：
- *         STEP_MAX = VMAX × 周期 = 400 × 0.06s = 24 单位
- *    这样每帧最多前移 24，稳态速度就真的压在 400 单位/秒（240° 量程下约 96°/s，
- *    约舵机空载能力的 1/4，留足余量给负载和过温降档），每帧的 ms 也正好落到 60ms 下限，
- *    目标一帧接一帧，舵机始终在「追一个连续前移的点」，不会起停。
- *    · ms 下限 60ms 与网页发送周期对齐；上限 400ms 只在手很慢时兜底（Δ 小于 24 时不会触发）。
- *    · 静默窗口 3s：从最后一帧算，松手 3s 后自动轮询自然恢复。 */
-#define ARM_DRAG_VMAX        400U
-#define ARM_DRAG_STEP_MAX    24U     /* = VMAX × 网页周期 60ms = 400×0.06，见下方推导 */
-#define ARM_DRAG_MIN_MS      60U
-#define ARM_DRAG_MAX_MS      400U
-#define ARM_DRAG_QUIET_MS    3000U
+/* ---- 拖动跟随（$ARM,JD）的速度约束 ----
+ * 旧实现（2026-12-02 之前）是「网页每 60ms 发一帧目标，固件把这一帧折算成一段 60ms 的
+ * 完整起停运动」：每 60ms 从 0 加速到 400 单位/s 再刹到 0，一秒 16.7 次；而实际周期
+ * = 60ms + HTTP/串口往返，舵机 60ms 就到点、然后站着等下一帧。每次静止负载都顺着
+ * 齿隙落一下、下一段再撞过去 —— 这是滑杆拖动抖动的直接来源，不是舵机的问题。
+ * 现在：JD 只**登记目标**，固件在 20ms 节拍上按速度上限自己逼近目标；每帧位移恒为
+ * 400×20/1000 = 8 单位、time 也按名义 20ms 报（由 sb_move_raw 折成 28/50ms），
+ * 与已经验证不抖的 POS 流式轨迹走同一条路径（帧间速度不归零，不会退进齿隙再撞出来）。
+ *   · 网页发 45ms 还是 100ms 只影响「目标新不新」，不影响运动平滑；
+ *   · 帧周期随过温档同步放大（arm_profile_period_ms：20→28/50ms），每帧位移不变
+ *     ⇒ 实际速度按 scale 降下来（≈286/160 单位/s），与 POS 同一降速口径；
+ *   · 静默 250ms 且已到位才退出跟随：松手后的最后一段由固件走完，网页不需要补帧；
+ *   · 静默 6500ms 仍未到位就硬退出（常温档全行程 980 单位 / 400 单位/s = 2.45s 走完，
+ *     过温 40% 档要 6.13s，所以取 6.5s，见下面 ARM_JOG_MAX_IDLE_MS；
+ *     这一条同时挡住「网页崩了/断网」时的无限跟随）。 */
+#define ARM_JOG_VMAX         400U    /* 拖动速度上限（单位/s），≈96°/s */
+#define ARM_JOG_IDLE_MS      250U    /* 目标静默 + 已到位 → 退出跟随 */
+#define ARM_JOG_MAX_IDLE_MS  6500U   /* 目标静默这么久还没到位 → 硬退出。
+                                        为什么是 6500：最慢档（过温 40%，每帧 8 单位 / 50ms
+                                        = 160 单位/s）走完最长行程 980 单位要 6.13s，取 6.5s 兜住；
+                                        网页崩了/断网时最多再走这 6.5s 就停 —— 而那个目标本来就是
+                                        用户最后拖到的位置，走完它比停在半路更合理。 */
 
-/* ---- 松手收尾（$ARM,J）的速度约束 ----
- * 拖动期间目标被「单帧 40 单位」钳住，松手那一刻滑杆终点往往还差一大段；
- * 固定 500ms 走完就是一次全速甩（手一松，臂「啪」地冲到位，然后回弹）。
- * 这里按距离给时间，速度压到 600 单位/秒（比拖动快一档，收尾要利落），夹在 300~1200ms。
+/* ---- 单轴点动（$ARM,J）的速度约束 ----
+ * 按钮/单轴输入给的目标可能离当前位置很远，固定 500ms 走完就是一次全速甩
+ * （臂「啪」地冲到位，然后回弹）。
+ * 这里按距离给时间，速度压到 600 单位/秒（比拖动快一档，点动要利落），夹在 300~1200ms。
  * 🔴 上限 1200 不是随手取的：固件那边的超时是 ms*2.5+2.5s = 5.5s，必须小于上位机
  *    _cmd_timeout 的 6.0s，否则上位机先弃权，报一个假的「应答超时」。 */
 #define ARM_J_VMAX           600U
 #define ARM_J_MIN_MS         300U
 #define ARM_J_MAX_MS         1200U
+
+/* ---- 六轴同步轨迹（$ARM,POS / HOME）的流式消抖 ----
+ * 抖动根因不是噪声，是「起停速度阶跃」+「六轴错时下发」+「位置 1 单位量化爬行」：
+ *   · 旧实现一次下发「目标 + ms」，舵机内部按 time 匀速跑完全程 —— 首末两端速度阶跃、
+ *     加速度是冲激，直接激励齿隙与结构弹性，带载必抖；
+ *   · SB_MoveAll 逐颗下发，六轴各差 ~0.87ms（115200 下一帧 10B），整臂起步先扭一下；
+ *   · 低速时相邻帧期望位置差 <1 单位，四舍五入会「停停走走」。
+ * 改成固件每 ARM_POS_PERIOD_MS 重采样一次**五次多项式**轨迹，把插值点逐帧喂给舵机：
+ *   · s(u)=u³(10-15u+6u²) 是「最小 jerk」解：位置/速度/加速度三阶连续，起停无冲击，
+ *     且只有 6 个乘加、无三角函数、无分段，比七段 S 曲线/余弦更贴合 MCU；
+ *   · 帧周期 = 每帧 time = ARM_POS_PERIOD_MS ⇒ 每轴严格匀速连续，不停-起；
+ *   · 🔴 周期必须是**绝对时刻**调度（arm_wait_until），不是「发完再 osDelay(20)」：
+ *     一帧六轴 60 字节（MOVE 帧 10B×6）@115200 8N1 ≈ 5.2ms，睡 20ms 的实际周期是 25ms，
+ *     而每帧仍告诉舵机 20ms，每周期多出的 5ms 静止就是自己造出来的 stick-slip ——
+ *     等于把要治的病又请回来；
+ *   · 🔴 过温降速（SB_SCALE_WARN/HOT）时，sb_move_raw 会把每帧 time 乘 100/scale，
+ *     周期必须用**同一公式**同步放大（arm_profile_period_ms），否则舵机永远追不完斜坡、
+ *     全程滞后、末帧猛冲。放大后整段轨迹按 100/scale 变慢（≤2.5×），与「最坏 40% 档」
+ *     的作业超时余量正好对齐（见 arm_job_timeout_ms）；
+ *   · 下发值取「定点累加的整数部分(floor)」= 误差扩散：低速进位均匀，不爬行。
+ * 速度上限 500 单位/s：六轴同步的母线/惯量压力比单轴大，取最慢轴
+ * （LX-224HV 空载 ≈0.22s/60° ≈ 272°/s ≈ 1136 单位/s）的 ~44%，带载留足余量。
+ * 五次多项式峰值速度 = (30/16)·|Δ|/T，故限速需 T ≥ |Δ|·1875/VMAX（ms），见 arm_profile_min_ms。 */
+#define ARM_POS_VMAX           500U    /* 六轴同步速度上限（单位/s） */
+#define ARM_POS_PERIOD_MS      20U     /* 流式下发周期，也是每帧 time（= 周期才匀速连续） */
+#define ARM_POS_TAIL_MS        150U    /* 末帧之后的追平余量（覆盖过温降速把末帧 20ms 拉成 50ms） */
 
 static const uint16_t k_home[SB_JOINT_NUM] = SB_HOME_POS_LIST;
 
@@ -329,14 +379,16 @@ static int arm_job_post(uint8_t kind, uint8_t joint, const uint16_t pos[],
     primask = __get_PRIMASK();
     __disable_irq();
 
-    /* 拖动作业允许被实名命令抢占（拖动本就「随时可被覆盖」）；JD 之间不互相抢。 */
-    if (s_job_busy && (s_job_kind == ARM_JOB_DRAG) && (kind != ARM_JOB_DRAG)) s_job_busy = 0U;
+    /* 实名作业优先：投递成功就把拖动跟随作废。
+       🔴 必须在同一段临界区里清 s_jog_mask：否则协议任务先投递、ArmTask 下一拍才看到，
+          这中间拖动还可能再发一帧，作业执行完后又接着跟一个过期的拖动目标（幽灵动作）。 */
     if (s_job_busy) { __set_PRIMASK(primask); return ARM_ERR_BUSY; }
+    s_jog_mask = 0U;
 
     s_job_result = ARM_ERR_FAULT;
     s_job_kind   = kind;
     s_job_joint  = joint;
-    if ((kind == ARM_JOB_MOVE_ONE) || (kind == ARM_JOB_DRAG)) {
+    if (kind == ARM_JOB_MOVE_ONE) {
         s_job_pos[joint] = SB_ClampPos(&s_sb, joint, pos[joint]);  /* 单轴作业只认自己那一格，不去碰别的轴 */
     } else {
         for (i = 0U; i < SB_JOINT_NUM; i++) s_job_pos[i] = SB_ClampPos(&s_sb, i, pos[i]);
@@ -350,6 +402,301 @@ static int arm_job_post(uint8_t kind, uint8_t joint, const uint16_t pos[],
 
     __set_PRIMASK(primask);
     return ARM_OK;
+}
+
+/* ================= 六轴同步轨迹（五次多项式 · 流式下发） =================
+ * 只在 ArmTask 里读写，不需要 volatile/临界区；被 $ARM,STOP 打断时靠 gen 显式比对
+ * 与 SB_MoveAll 内部的中止探针双保险停下，见 arm_profile_run。 */
+
+static struct {
+    uint16_t start[SB_JOINT_NUM];   /* 各轴轨迹起点（动作前回读 p0，离线旧值兜底） */
+    int32_t  delta[SB_JOINT_NUM];   /* 终点 - 起点（有符号） */
+    uint16_t last[SB_JOINT_NUM];    /* 上一帧真正下发的值：逐帧单调保护用 */
+    uint32_t total_ms;              /* 轨迹总时长（已含速度校核、向上取整到帧周期） */
+} s_prof;
+
+/* 速度校核下限：峰值速度 (30/16)·|Δ|/T ≤ ARM_POS_VMAX ⇒ T ≥ |Δ|·1875/VMAX（ms），六轴取最大。
+ * start 传「估算起点」：POS/HOME 投递前用 j.target 估一次（保证作业超时按校核后时长算），
+ * 执行时再用真实回读 p0 重算一次（arm_profile_run 里），两处口径一致。 */
+static uint32_t arm_profile_min_ms(const uint16_t goal[SB_JOINT_NUM],
+                                   const uint16_t start[SB_JOINT_NUM])
+{
+    uint32_t T = 0U;
+    uint8_t i;
+    for (i = 0U; i < SB_JOINT_NUM; i++) {
+        int32_t d = (int32_t)goal[i] - (int32_t)start[i];
+        uint32_t t;
+        if (d < 0) d = -d;
+        t = ((uint32_t)d * 1875U) / ARM_POS_VMAX;
+        if (t > T) T = t;
+    }
+    if (T < ARM_POS_PERIOD_MS) T = ARM_POS_PERIOD_MS;
+    if (T > 60000U) T = 60000U;
+    return T;
+}
+
+/* 归一化进度 s(u)=u³(10-15u+6u²) 的 Q16 定点值（u=elapsed/total）。
+ * 六轴共用同一个 s，每帧只算一次。
+ * 🔴 五阶 smoothstep 关于 u=0.5 严格对称：s(1-u) = 1 - s(u)。
+ *    直接算 u→1 时 10u³-15u⁴+6u⁵ 正负项几乎相消，定点截断误差被 15 倍放大，
+ *    实测 980 单位行程末端会出现「990→989」的 1 单位倒退（一次次微小的反向 tick，
+ *    正是要消除的抖动）。所以 u>0.5 时改用 v=1-u 在良态区算 S(v)，再取 65536-S(v)。
+ *    两条分支都不会溢出：v ≤ 32768 ⇒ 各项 ≤ 16384，10/15/6 倍后仍远小于 int32。 */
+static int32_t arm_profile_shape(uint32_t elapsed_ms, uint32_t total_ms)
+{
+    uint64_t u, v, v2, v3, v4, v5;
+    int64_t  s;
+    int      upper;
+
+    u = ((uint64_t)elapsed_ms * 65536ULL) / (uint64_t)total_ms;
+    if (u >= 65536ULL) return 65536;          /* 末帧精确落点：s(1)=1 */
+
+    upper = (u > 32768ULL);
+    v  = upper ? (65536ULL - u) : u;
+    v2 = (v * v) >> 16;
+    v3 = (v2 * v) >> 16;
+    v4 = (v3 * v) >> 16;
+    v5 = (v4 * v) >> 16;
+    s  = 10LL * (int64_t)v3 - 15LL * (int64_t)v4 + 6LL * (int64_t)v5;
+    if (s < 0LL)     s = 0LL;
+    if (s > 65536LL) s = 65536LL;
+    return (int32_t)(upper ? (65536LL - s) : s);
+}
+
+/* 下发一帧：把 elapsed 时刻的插值点逐轴喂给舵机，每帧 time = ARM_POS_PERIOD_MS。
+ * P_q 用 Q8 定点，下发取 P_q>>8（floor）= 误差扩散：低速进位均匀，
+ * 不出现「几帧同一值、下一帧跳 1」的停停走走。start/goal 都在软限位内且单调，
+ * P_q 恒 ≥ 10<<8，不会取负。
+ * 🔴 再加一道「只进不退」的硬保护：定点误差若让某一帧比上一帧退 1 个单位，
+ *    舵机就会做一次真正的反向动作（齿隙被来回啃，正是抖动来源）。
+ *    这里把它钳在上一帧的值上，同时不许越过终点（终点末帧由 shape 精确给出）。 */
+static int arm_profile_step(uint32_t elapsed_ms)
+{
+    int32_t s_q = arm_profile_shape(elapsed_ms, s_prof.total_ms);
+    uint16_t pos[SB_JOINT_NUM];
+    uint8_t i;
+    for (i = 0U; i < SB_JOINT_NUM; i++) {
+        int32_t P_q = ((int32_t)s_prof.start[i] << 8)
+                    + (int32_t)(((int64_t)s_prof.delta[i] * (int64_t)s_q) >> 8);
+        int32_t P   = P_q >> 8;
+        int32_t g   = (int32_t)s_prof.start[i] + s_prof.delta[i];
+        if (s_prof.delta[i] >= 0) {
+            if (P < (int32_t)s_prof.last[i]) P = (int32_t)s_prof.last[i];
+            if (P > g)                       P = g;
+        } else {
+            if (P > (int32_t)s_prof.last[i]) P = (int32_t)s_prof.last[i];
+            if (P < g)                       P = g;
+        }
+        s_prof.last[i] = (uint16_t)P;
+        pos[i] = (uint16_t)P;
+    }
+    return SB_MoveAll(&s_sb, pos, ARM_POS_PERIOD_MS);
+}
+
+/* 本帧的**实际**帧间隔：必须与 servo_bus.c 的 sb_scale_time() 同一公式（time*100/scale），
+ * 才能保证「我们等的时间」与「告诉舵机的时间」逐毫秒相等。两者一旦不等，舵机就会在每个
+ * 周期末尾静止一小段再起步 —— 那正是要消除的 stick-slip（过温 40% 档时最明显：
+ * 若仍按 20ms 发、而每帧 time 已被折成 50ms，舵机永远追不完斜坡，末帧猛冲）。
+ * scale=0（过温锁停）返回 0：下一帧 sb_move_raw 会回 SB_ERR_FAULT_LOCK，直接收工。 */
+static uint32_t arm_profile_period_ms(void)
+{
+    uint8_t  scale = SB_GetSpeedScale(&s_sb);
+    uint32_t p;
+    if (scale == 0U) return 0U;
+    p = ((uint32_t)ARM_POS_PERIOD_MS * 100U) / (uint32_t)scale;
+    return (p < ARM_POS_PERIOD_MS) ? ARM_POS_PERIOD_MS : p;
+}
+
+/* 等到绝对时刻 due（HAL tick）。用绝对值而不是「每帧睡 20ms」：一帧六轴要发 60 字节
+ * ≈ 5.2ms（115200 8N1，MOVE 帧 10 字节 × 6），若写成「发完再 osDelay(20)」，实际周期就是
+ * 25ms 左右，而每帧仍告诉舵机 20ms —— 每周期多出的 5ms 静止就是自己造出来的抖动。
+ * 睡过头不会累积（due 是绝对时刻，下一轮只补差值），1ms tick 下实际误差 ≤1ms。 */
+static void arm_wait_until(uint32_t due)
+{
+    int32_t left;
+    while ((left = (int32_t)(due - HAL_GetTick())) > 0)
+    {
+        osDelay((uint32_t)left);
+    }
+}
+
+/* 流式执行六轴轨迹：goal 为钳位后的目标、start 为动作前回读 p0、req_ms 已按 target 校核。
+ * 首帧从 t=0 立即下发（无采样滞后），之后按绝对时刻 t0+k*period 逐帧发，末帧 = 终点（速度 0）。
+ * period 取自当前降速档（arm_profile_period_ms），与每帧 time 的折算保持同一口径。
+ * 返回 SB_OK / SB_ERR_ABORT（STOP）/ 发送错误；SB_MoveAll 自带 fault 锁与中止探针。 */
+static int arm_profile_run(const uint16_t goal[SB_JOINT_NUM], uint16_t req_ms,
+                           const uint16_t start[SB_JOINT_NUM], uint32_t gen)
+{
+    uint32_t total, elapsed, due, period;
+    uint8_t i;
+    int r;
+
+    for (i = 0U; i < SB_JOINT_NUM; i++) {
+        s_prof.start[i] = start[i];
+        s_prof.delta[i] = (int32_t)goal[i] - (int32_t)start[i];
+        s_prof.last[i]  = start[i];      /* 单调保护的基准：第一帧只能从起点往前 */
+    }
+    total = arm_profile_min_ms(goal, start);
+    if (total < req_ms) total = req_ms;
+    /* 向上取整到帧周期：末帧与中间帧同为整 20ms，time 统一，轨迹形状才精确 */
+    total = ((total + ARM_POS_PERIOD_MS - 1U) / ARM_POS_PERIOD_MS) * ARM_POS_PERIOD_MS;
+    s_prof.total_ms = total;
+
+    due = HAL_GetTick();   /* 第 1 帧现在就发（s(20ms) 已离开 0 一点点，缓起） */
+    for (elapsed = ARM_POS_PERIOD_MS; elapsed <= total; elapsed += ARM_POS_PERIOD_MS) {
+        r = arm_profile_step(elapsed);
+        if (r != SB_OK) return r;
+        if (elapsed >= total) break;             /* 末帧=终点，速度 0，走完留给尾部 settle */
+        if (s_stop_gen != gen) return SB_ERR_ABORT;
+
+        period = arm_profile_period_ms();        /* 与下一帧 time 的折算同步，过温时一起放大 */
+        if (period == 0U) return SB_ERR_FAULT_LOCK;
+        due += period;
+        arm_wait_until(due);
+        if (s_stop_gen != gen) return SB_ERR_ABORT;
+    }
+    return SB_OK;
+}
+
+/* POS/HOME 投递前的速度校核：用「钳位目标 vs 上次下发目标」估算下限，不足则延长 ms。
+ * 回帧仍回用户请求的 ms（语义不变），只有作业超时与实际轨迹按延长后的时长走。
+ * goal 在这里是未钳位的解析值，先钳位再算，保证下限与实际下发口径一致。 */
+static uint16_t arm_profile_limit_ms(uint16_t req_ms, const uint16_t goal[SB_JOINT_NUM])
+{
+    uint16_t gc[SB_JOINT_NUM], cur[SB_JOINT_NUM];
+    uint32_t t;
+    uint8_t i;
+    for (i = 0U; i < SB_JOINT_NUM; i++) {
+        gc[i]  = SB_ClampPos(&s_sb, i, goal[i]);
+        cur[i] = s_sb.j[i].target;
+    }
+    t = arm_profile_min_ms(gc, cur);
+    return (t > req_ms) ? (uint16_t)t : req_ms;
+}
+
+/* ================= 拖动跟随（20ms 连续流） =================
+ * $ARM,JD 只登记目标；真正的运动由这里按固定节拍生成：名义每 ARM_POS_PERIOD_MS 一帧
+ * （过温档按 scale 同口径放大，与 POS 完全一致），名义速度上限 400 单位/s，
+ * 每帧位移 ≤ VMAX×20ms 且在帧与帧之间舵机一直在走、速度不归零 ——
+ * 与 POS 的流式五次多项式是同一条已被实机验证不抖的路径。
+ * 只在 ArmTask 里跑；新的 JD 只改目标，不打断这个循环（最新值胜出）。
+ *
+ * 退出条件（除「mask 已被别处清掉」外都会清 mask）：
+ *   · 已到位 且 目标静默 ≥250ms        —— 正常收尾（松手后的最后一段也走完）
+ *   · 目标静默 ≥6500ms 仍未到位        —— 硬退出（网页崩了/断网，不许无限跟）
+ *   · 有实名作业投递（s_job_busy）      —— 让路，随后由 ARM_TaskTick 紧接着执行作业
+ *   · 急停代数变了（$ARM,STOP）        —— 立即停手，一帧都不再发
+ *   · 过温锁停 / 总线发送失败          —— 与 POS 同口径：出错就不假装还在跟
+ * 🔴 正常收尾时清 mask 必须在临界区里复核 s_jog_stamp：若正好有新帧在这一刻到达，
+ *    直接清会把那一帧吞掉（滑杆表现为「偶尔丢一拍」）。 */
+static void arm_jog_run(void)
+{
+    uint32_t due, period, gen, stamp;
+    uint8_t  i, mask, settled, quit;
+    int32_t  step, d, s;
+
+    if (s_jog_mask == 0U) return;
+
+    gen   = s_stop_gen;
+    due   = HAL_GetTick();
+    stamp = s_jog_stamp;
+    quit  = 0U;
+    s_jog_ready = 0U;                 /* 本段重新从真实位置取起点 */
+
+    for (;;)
+    {
+        mask = s_jog_mask;
+        if (mask == 0U) return;       /* 已被别处清掉（实名作业投递时） */
+
+        /* 先判退出，避免「已经该停还多发一帧」 */
+        if (s_job_busy != 0U) { quit = 1U; break; }
+        if (s_stop_gen != gen) { quit = 1U; break; }
+
+        period = arm_profile_period_ms();
+        if (period == 0U) { quit = 1U; break; }      /* 过温锁停：一帧都不发 */
+
+        /* 新加入的轴：用**真实位置**做起点（一次读 ~3ms）。
+           🔴 读不到就本拍跳过、下一拍重读；绝不用 j.target / j.pos 这类缓存值兜底 ——
+              它们可能是上一段/上电时的旧值，首帧会把臂往一个幻影位置拽一下，
+              那一下本身就是可见的甩尾，正是要避免的。 */
+        for (i = 0U; i < SB_JOINT_NUM; i++)
+        {
+            uint8_t bit = (uint8_t)(1U << i);
+            if (((mask & bit) != 0U) && ((s_jog_ready & bit) == 0U))
+            {
+                uint16_t p0 = 0U;
+                if (SB_ReadPos(&s_sb, i, &p0) != SB_OK) continue;   /* 读不到：本拍不动它，下一拍重读 */
+                s_jog_cmd[i]  = p0;
+                s_jog_sent[i] = 0xFFFFU;  /* 强制发第一帧：顺带把未使能的舵机拉起来 */
+                s_jog_ready  |= bit;
+            }
+        }
+
+        /* 🔴 位移按**名义** 20ms 算、报给舵机的 time 也必须按名义 20ms：
+           sb_move_raw 里 sb_scale_time 会把 time 折成 time*100/scale。
+           若这里传放大后的 period（40% 档 = 50ms），舵机被要求 125ms 走完这一帧，
+           而下一帧 50ms 后就到 —— 它永远追不完，每帧都在重起，正是要消除的 stick-slip。
+           现在：位移恒为 400×20/1000 = 8 单位，舵机实际用时 = period（40% 档 50ms），
+           我们也就等 period —— 与 POS 的「名义 20ms 切片 + 同口径放大」逐毫秒一致，
+           过温时速度按 scale 降下来（40% 档 ≈160 单位/s），和 POS 同一个降速口径。 */
+        step = (int32_t)(((uint32_t)ARM_JOG_VMAX * ARM_POS_PERIOD_MS) / 1000U);
+        if (step < 1) step = 1;
+
+        settled = 1U;
+        for (i = 0U; i < SB_JOINT_NUM; i++)
+        {
+            if ((mask & (uint8_t)(1U << i)) == 0U) continue;
+            if ((s_jog_ready & (uint8_t)(1U << i)) == 0U) { settled = 0U; continue; }  /* 起点未读到：本拍不发，继续等下一拍 */
+
+            d = (int32_t)s_jog_tgt[i] - (int32_t)s_jog_cmd[i];
+            if (d != 0)
+            {
+                if      (d >  (step * 2)) s =  step;
+                else if (d < -(step * 2)) s = -step;
+                else                      s = d / 2;   /* 近端减半：收口柔和，不硬刹 */
+                if (s == 0) s = (d > 0) ? 1 : -1;
+                s_jog_cmd[i] = (uint16_t)((int32_t)s_jog_cmd[i] + s);
+            }
+
+            if (s_jog_cmd[i] != s_jog_sent[i])
+            {
+                /* 发帧前再查一次：STOP / 实名作业可能在上面几行之间到达 */
+                if ((s_job_busy != 0U) || (s_stop_gen != gen)) { quit = 1U; break; }
+                if (SB_MoveFast(&s_sb, i, s_jog_cmd[i], (uint16_t)ARM_POS_PERIOD_MS) != SB_OK) { quit = 1U; break; }
+                s_jog_sent[i] = s_jog_cmd[i];
+            }
+
+            if (s_jog_cmd[i] != s_jog_tgt[i]) settled = 0U;
+        }
+        if (quit != 0U) break;
+
+        stamp = s_jog_stamp;
+        if (settled != 0U)
+        {
+            if ((uint32_t)(HAL_GetTick() - stamp) >= ARM_JOG_IDLE_MS) break;
+        }
+        else if ((uint32_t)(HAL_GetTick() - stamp) >= ARM_JOG_MAX_IDLE_MS)
+        {
+            break;      /* 静默太久还没到位：硬退出，不再追 */
+        }
+
+        due += period;
+        if ((int32_t)(HAL_GetTick() - due) > 0) due = HAL_GetTick();   /* 落后就重对齐，不补发 */
+        arm_wait_until(due);
+    }
+
+    /* 收尾：quit=1（STOP/被作业抢占/故障）→ 无条件作废，绝不能在作业结束后续跟旧目标；
+       正常收尾 → 临界区里复核 stamp，别把刚好到达的新帧吞掉（没清就把 mask 留给下一拍）。 */
+    {
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        if ((quit != 0U) || ((s_jog_stamp == stamp) && (s_job_busy == 0U)))
+        {
+            s_jog_mask  = 0U;
+            s_jog_ready = 0U;
+        }
+        __set_PRIMASK(primask);
+    }
 }
 
 static void arm_run_job(void)
@@ -396,28 +743,6 @@ static void arm_run_job(void)
     s_active_gen = gen;       /* 给 J5 两段式的中止探针用 */
     __set_PRIMASK(primask);
 
-    /* ---- 拖动：唯一的「不验证」路径 ----
-     * 不读起点、不等 settle、不回读 —— 每条只花一次组帧发送（~1ms），
-     * 这样 60ms 一发的滑杆帧能全部进来，不会被 150ms 的验证窗口挡掉。
-     * 代价：这里回不了「动没动」，所以 JD 的回帧只表示「目标已并入邮箱」，
-     * 拖动结束后必须再发一条实名 $ARM,J 来要真实结果。 */
-    if (kind == ARM_JOB_DRAG)
-    {
-        i = joint;
-        /* 🔴 再查一次代数：上面那段临界区之外到这一句之间（~几百 ns）仍可能被 STOP 抢占。
-         *    SB_MoveFast 不像 SB_MovePos/SB_MoveAll 那样自带探针，所以这里自己挡一次 ——
-         *    保证「本条作业投递之后才来的 STOP」不会在它后面再发出一条移动帧。
-         *    注意：STOP **之后**才到的拖动帧已经在 ARM_Exec 里刷新过 s_job_gen，
-         *    gen 与 s_stop_gen 相等，不会被这一句误杀（那是新命令，该走）。 */
-        if (s_stop_gen != gen) {
-            arm_job_finish(ARM_ERR_BUSY, seq);
-            return;
-        }
-        rc = SB_MoveFast(&s_sb, i, pos[i], ms);
-        arm_job_finish(arm_map_sb(rc), seq);   /* 结果无人等，但码仍要如实（诊断/日志用） */
-        return;
-    }
-
     /* 动作前读一次真实位置：既是「在线」证明，也是「动没动」的基准 */
     for (i = 0U; i < SB_JOINT_NUM; i++) {
         p0[i] = s_sb.j[i].pos;
@@ -433,23 +758,40 @@ static void arm_run_job(void)
             if (SB_ReadPos(&s_sb, i, &p) == SB_OK) { p0[i] = p; p0_ok[i] = 1U; }
         }
     }
-
-    switch (kind)
+    if (kind == ARM_JOB_MOVE_ALL || kind == ARM_JOB_HOME)
     {
-    case ARM_JOB_MOVE_ALL:
-    case ARM_JOB_HOME:
-        /* HOME 也用快照 pos[]（= 钳位后的 k_home）：让「下发的」和「拿来回读验证的」
-           是同一份数组，不给以后改零位留口径分叉。 */
-        move_rc = SB_MoveAll(&s_sb, pos, ms);
-        break;
-
-    case ARM_JOB_MOVE_ONE:
+        /* ① 补读一次：总线偶发丢一个应答很常见，不该让一次噪声把整条命令判死。
+           🔴 只对六轴作业补读。单轴作业的 p0_ok[其它轴] 本来就是 0（没去读），
+              若在这里无差别补读，会给每条 $ARM,J 平白加 5 次读（≈50ms）并多占总线。 */
+        for (i = 0U; i < SB_JOINT_NUM; i++) {
+            if (!p0_ok[i]) {
+                p = 0U;
+                if (SB_ReadPos(&s_sb, i, &p) == SB_OK) { p0[i] = p; p0_ok[i] = 1U; }
+            }
+        }
+        /* ② 六轴同步：流式五次多项式轨迹（内部每 20ms 下发一帧并查急停）。
+           pos[] 是钳位后的快照目标，p0 是动作前回读起点；轨迹末端速度=0，
+           返回后只需补一个追平尾段（过温降速最坏把末帧 20ms 拉成 50ms）。
+           🔴 轨迹的起点必须是真的。p0 的兜底值是「上一次轮询到的位置」（最长 1s 前），
+              一旦某轴这次读不到就退回它，首帧会先把舵机往那个幻影位置拽一下、再拐回目标 ——
+              这一下本身就是一次可见的甩尾，比不做轨迹还糟（旧实现直接发目标，不受起点影响；
+              这是改成「按起点规划」后新引入的依赖，所以必须堵死）。
+              故 POS/HOME 对起点零容忍：六轴有一个读不到（补读后仍失败）就不发任何帧、回 6。
+              单轴 $ARM,J 不受影响：它不按轨迹走，p0 只用于「动没动」的判据；
+              某轴读不到位置时，仍能用 J 点动把它救回来 —— 恢复通道没有被堵掉。 */
+        for (i = 0U; i < SB_JOINT_NUM; i++) {
+            if (!p0_ok[i]) { arm_job_finish(ARM_ERR_NO_RESPONSE, seq); return; }
+        }
+        move_rc = arm_profile_run(pos, ms, p0, gen);
+    }
+    else if (kind == ARM_JOB_MOVE_ONE)
+    {
         /* 单轴走 SB_MovePos：J5 会做背隙补偿两段式，这里阻塞是设计如此 */
         move_rc = SB_MovePos(&s_sb, i, pos[i], ms);
-        break;
-
-    default:
-        break;
+    }
+    else
+    {
+        move_rc = SB_OK;
     }
 
     /* 🔴 下发这一步就失败时，绝不能继续往下做「动没动」的验证：
@@ -459,22 +801,20 @@ static void arm_run_job(void)
         return;
     }
 
-    /* 等舵机把这一段行程走完再验证。
-       🔴 固定 80ms 是错的（2026-11-28 实测踩到）：SB_MoveAll / SB_MoveFast 都是
-          「发一帧立刻返回」，舵机按 time_ms 匀速靠近目标，80ms 只走了 8%；
-          位移往往还不到 ARM_MOVE_MIN_STEP(3)，而 d2 又大于 TARGET_TOL(10)，
-          于是必然落进「在线但没动」→ ERR,7。
-          症状极具误导性：$ARM,HOME 明明六轴都转到位了，回包却两次都是 7，
-          现场看着「舵机在动」和「回复说没动」互相矛盾。
-          这里改成按 ms 等比等满（+150ms 覆盖启动延迟与收尾），
-          并封顶 ARM_MOVE_SETTLE_MAX_MS：超过封顶时舵机已明显移动，
-          d1 自然 ≥ ARM_MOVE_MIN_STEP，验证仍会判成功。
+    /* 六轴流式轨迹已把行程逐帧走完，只补追平尾段；单轴仍按 ms 等比等满再验证。
+       🔴 固定 80ms 是错的（2026-11-28 实测踩到）：SB_MovePos 是「发一帧立刻返回」，
+          舵机按 time_ms 匀速靠近目标，80ms 只走了 8%，位移往往还不到
+          ARM_MOVE_MIN_STEP(3)，而 d2 又大于 TARGET_TOL(10)，必然落进「在线但没动」→ ERR,7。
        🔴 用 osDelay 而不是 HAL_Delay：HAL_Delay 是忙等，会占满 CPU、饿死空闲任务；
        🔴 切成 10ms 一片、每片查急停代数：$ARM,STOP 在这段等待里也要能叫停。 */
-    settle = (ms > (ARM_MOVE_SETTLE_MAX_MS - ARM_MOVE_SETTLE_MIN_MS))
-           ? (uint16_t)(ARM_MOVE_SETTLE_MAX_MS - ARM_MOVE_SETTLE_MIN_MS)
-           : ms;
-    settle = (uint16_t)(settle + ARM_MOVE_SETTLE_MIN_MS);
+    if (kind == ARM_JOB_MOVE_ALL || kind == ARM_JOB_HOME) {
+        settle = ARM_POS_TAIL_MS;
+    } else {
+        settle = (ms > (ARM_MOVE_SETTLE_MAX_MS - ARM_MOVE_SETTLE_MIN_MS))
+               ? (uint16_t)(ARM_MOVE_SETTLE_MAX_MS - ARM_MOVE_SETTLE_MIN_MS)
+               : ms;
+        settle = (uint16_t)(settle + ARM_MOVE_SETTLE_MIN_MS);
+    }
 
     for (t = 0U; ((uint32_t)t * 10U) < (uint32_t)settle; t++)
     {
@@ -529,6 +869,12 @@ void ARM_Init(void)
     s_job_gen     = 0U;
     s_active_gen  = 0xFFFFFFFFU;   /* 没有作业在跑：与任何 s_stop_gen 都不等 */
     s_pump_hook   = NULL;
+    s_last_goal_valid = 0U;        /* 上电没有「上次目标」：$ARM,RESUME 回 OK,ARM,RESUME,0 且不动 */
+    { uint8_t k; for (k = 0U; k < SB_JOINT_NUM; k++) { s_last_goal[k] = 0U; s_jog_tgt[k] = 0U;
+                                                       s_jog_cmd[k] = 0U; s_jog_sent[k] = 0xFFFFU; } }
+    s_jog_mask  = 0U;
+    s_jog_stamp = 0U;
+    s_jog_ready = 0U;
     SB_SetAbortProbe(arm_abort_probe);   /* J5 两段式的中止探针（纯函数指针，调度器启动前设置安全） */
     SB_Init(&s_sb);
 }
@@ -545,14 +891,22 @@ void ARM_SetPumpHook(uint8_t (*fn)(void))
 
 void ARM_TaskTick(void)
 {
+    /* 拖动跟随优先：它自己就是一段 20ms 的连续循环，跑完（或被实名作业/STOP 抢占）才往下走。
+       实名作业率先执行：s_job_busy 在投递时就置位，arm_jog_run 的「让路」检查也保证
+       拖动不会和作业抢总线；它退出后这里紧接着执行作业，不会白等一个 10ms 拍。 */
+    if (s_job_busy == 0U) arm_jog_run();
     arm_run_job();       /* 有作业先执行（可能阻塞到运动结束） */
     SB_Tick10ms(&s_sb);  /* 再走一拍轮询：位置 1s / 电压 5s / 温度状态机 */
 }
 
 /* 本次作业的等待上限：行程部分按**最坏降速档**折算（过温 40% 档时舵机实际用时
-   = ms*100/40 = 2.5×ms），再加固定余量（J5 两段式 settle + 6 轴回读最坏 6×30ms + 调度抖动）。
-   🔴 不能用 1×ms 或 2×ms：长行程恰好撞上 70℃ 降档时，臂还在走，协议任务就到点回 ERR,4，
-      看起来像「作业没执行」。取 2.5 倍后，只有真卡死才会超时。 */
+   = ms*100/40 = 2.5×ms），再加固定余量（尾部 settle + 6 轴回读最坏 6×30ms + 调度抖动）。
+   🔴 不能用 1×ms 或 2×ms：长行程恰好撞上 75℃ 降档（40% 档）时，臂还在走，协议任务就到点回 ERR,4，
+      看起来像「作业没执行」。取 2.5 倍后，只有真卡死才会超时。
+   🔴 流式轨迹（POS/HOME）下这里的 ms 是**校核后的名义总时长**（arm_profile_limit_ms），
+      实际墙钟 = 名义时长×100/scale ≤ 2.5×名义，正好被这条上限覆盖 —— 前提是投递时的
+      估算起点（j.target）与执行时的真实起点（p0）一致；流式每帧都刷新 j.target，
+      正常路径下两者只差一帧（≤几个单位），不会让实际时长反超上限。 */
 static uint32_t arm_job_timeout_ms(void)
 {
     return (((uint32_t)s_job_ms * 5U) / 2U) + ARM_JOB_TIMEOUT_BASE_MS;
@@ -608,6 +962,18 @@ static int arm_wait_job(uint32_t seq, uint32_t gen)
     return (int)s_job_result;
 }
 
+/* 记下这次六轴作业的目标（钳位后），供 $ARM,RESUME「从当前位置走回去」。
+ * 只在 POS/HOME 投递成功后调用；ARM_JOB_MOVE_ONE / DRAG 不调用（见上方状态的说明）。
+ * 这里再钳一次是幂等的：投递时同一规则已经钳过，重复调用不会改变结果。 */
+static void arm_last_goal_save(const uint16_t goal[SB_JOINT_NUM])
+{
+    uint8_t i;
+    for (i = 0U; i < SB_JOINT_NUM; i++) {
+        s_last_goal[i] = SB_ClampPos(&s_sb, i, goal[i]);
+    }
+    s_last_goal_valid = 1U;
+}
+
 int ARM_Exec(const char *arg, char *out, uint16_t out_max)
 {
     char sub[10];
@@ -642,13 +1008,18 @@ int ARM_Exec(const char *arg, char *out, uint16_t out_max)
             ms = v;
         }
         if (s_sb.fault)    return ARM_ERR_FAULT;
-        rc = arm_job_post(ARM_JOB_MOVE_ALL, 0U, pos, (uint16_t)ms, &seq, &gen);
-        if (rc != ARM_OK) return rc;          /* 4=忙（拖动作业会被自动抢占，其余要等） */
+        {
+            uint32_t req_ms = ms;            /* 回帧用：保持用户请求的语义 */
+            ms = arm_profile_limit_ms((uint16_t)req_ms, pos);   /* 速度校核：不足则延长，消抖前提 */
+            rc = arm_job_post(ARM_JOB_MOVE_ALL, 0U, pos, (uint16_t)ms, &seq, &gen);
+            if (rc != ARM_OK) return rc;      /* 4=忙（拖动作业会被自动抢占，其余要等） */
+            arm_last_goal_save(pos);          /* 投递成功即记目标：被 STOP 打断也要能「回来」 */
 
-        rc = arm_wait_job(seq, gen);
-        if (rc != ARM_OK) return rc;
-        (void)snprintf(out, out_max, "OK,ARM,POS,%u", (unsigned)ms);
-        return ARM_OK;
+            rc = arm_wait_job(seq, gen);
+            if (rc != ARM_OK) return rc;
+            (void)snprintf(out, out_max, "OK,ARM,POS,%u", (unsigned)req_ms);
+            return ARM_OK;
+        }
     }
 
     /* ---------- 单轴移动 ---------- */
@@ -695,105 +1066,56 @@ int ARM_Exec(const char *arg, char *out, uint16_t out_max)
             ms = v;
         }
         if (s_sb.fault) return ARM_ERR_FAULT;
-        rc = arm_job_post(ARM_JOB_HOME, 0U, k_home, (uint16_t)ms, &seq, &gen);
-        if (rc != ARM_OK) return rc;
+        {
+            uint32_t req_ms = ms;            /* 回帧用 */
+            ms = arm_profile_limit_ms((uint16_t)req_ms, k_home);   /* HOME 同样限速校核 */
+            rc = arm_job_post(ARM_JOB_HOME, 0U, k_home, (uint16_t)ms, &seq, &gen);
+            if (rc != ARM_OK) return rc;
+            arm_last_goal_save(k_home);       /* 同 POS：HOME 也是一条可「回来」的整臂目标 */
 
-        rc = arm_wait_job(seq, gen);
-        if (rc != ARM_OK) return rc;
-        (void)snprintf(out, out_max, "OK,ARM,HOME,%u", (unsigned)ms);
-        return ARM_OK;
+            rc = arm_wait_job(seq, gen);
+            if (rc != ARM_OK) return rc;
+            (void)snprintf(out, out_max, "OK,ARM,HOME,%u", (unsigned)req_ms);
+            return ARM_OK;
+        }
     }
 
-    /* ---------- 拖动单轴（不验证，只保证「目标已并入邮箱」） ----------
-     * 存在的唯一理由：拖动 60ms 一发，若走实名 $ARM,J 的「回读验证」，
-     * 每条要占协议任务 ~150ms（J5 更久），60ms 一发的帧必然被挡在外面
-     * （固件会回 ERR,4「正在执行上一条」）→ 手感一顿一顿、还刷满错误提示。
-     * 这里只投递、立即回，不等验证；同轴已有作业时直接改目标（最新值胜出），不排队。
-     * 🔴 所以它的 OK 只代表「已并入」，不代表「动了」：
-     *    拖动结束必须补一条实名 $ARM,J 去要真实结果（它是唯一能回 ERR,6/7 的）。 */
+    /* ---------- 拖动跟随（只登记目标，运动由 arm_jog_run 按 20ms 节拍生成） ----------
+     * 为什么不能走实名 $ARM,J：它每条要占协议任务 ~150ms（settle + 回读验证），
+     * 滑杆 45ms 一发会被整段挡在外面（回 ERR,4），手感就是「一拖一顿」。
+     * 为什么也不能像旧版那样「一帧目标 = 一段 60ms 的完整运动」：见 ARM_JOG_* 的注释，
+     * 那是 16.7Hz 的起停，负载每次都在齿隙里落一下再撞过去 —— 拖动抖动的根因。
+     * 现在这条路只做三件事：解析 → 校验 → 写进跟随寄存器，立即回（不碰作业邮箱、不等总线）。
+     * 🔴 它的 OK 只代表「目标已登记」，不代表舵机动了；真实位置永远看 $ARM,READ。 */
     if (strcmp(sub, "JD") == 0)
     {
+        uint16_t tgt;
+
         if (!arm_parse_u32(&p, &v) || v < 1U || v > SB_JOINT_NUM) return ARM_ERR_PARAM;
         i = (uint8_t)(v - 1U);
         if (!arm_parse_u32(&p, &v) || v > SB_POS_MAX) return ARM_ERR_PARAM;
-        pos[i] = (uint16_t)v;
+        /* 5 字段（旧的 ms）已废弃：节拍由固件定，带 ms 只会让人以为还能指定速度。
+           明确回参数错，不静默忽略。 */
+        if (arm_parse_u32(&p, &v)) return ARM_ERR_PARAM;
 
-        /* ① 单帧步长钳位：手猛拖时目标会一次跳几百单位，即使限了速度，那一段仍是长行程
-           全速跑。这里只走到「上次目标 ± ARM_DRAG_STEP_MAX」，剩下的由后续帧接力 ——
-           臂的表现是「恒定速度追手」，不会甩出去。
-           必须在算 ms 之前做：② 的时间要按钳后的真实位移算，否则给了 400ms 却只走 40 单位，
-           反而变慢。 */
-        {
-            int32_t delta = (int32_t)pos[i] - (int32_t)s_sb.j[i].target;
-            if (delta > (int32_t)ARM_DRAG_STEP_MAX) {
-                pos[i] = (uint16_t)((int32_t)s_sb.j[i].target + (int32_t)ARM_DRAG_STEP_MAX);
-            } else if (delta < -(int32_t)ARM_DRAG_STEP_MAX) {
-                pos[i] = (uint16_t)((int32_t)s_sb.j[i].target - (int32_t)ARM_DRAG_STEP_MAX);
-            }
-            /* target ± STEP 可能压到 0 以下（uint16_t 回绕），先按通用安全限位兜一层；
-               真正的软限位钳位在 arm_job_post / 覆盖路径里还会再做一次。 */
-            if (pos[i] < SB_POS_SAFE_MIN) pos[i] = SB_POS_SAFE_MIN;
-            if (pos[i] > SB_POS_SAFE_MAX) pos[i] = SB_POS_SAFE_MAX;
-        }
+        if (s_sb.fault)        return ARM_ERR_FAULT;
+        if (!s_sb.j[i].online) return ARM_ERR_NO_RESPONSE;   /* 已知离线：不假装在跟手 */
 
-        /* ② 没带 ms ⇒ 按「钳后距上次目标的距离」算时间，把速度压在 ARM_DRAG_VMAX 以下。
-           带 ms ⇒ 原样尊重，供调试/特殊场景用。 */
-        if (arm_parse_u32(&p, &v))
-        {
-            if (v == 0U || v > 60000U) return ARM_ERR_PARAM;
-            ms = v;
-        }
-        else
-        {
-            int32_t  d = (int32_t)pos[i] - (int32_t)s_sb.j[i].target;
-            uint32_t t;
-            if (d < 0) d = -d;
-            t = ((uint32_t)d * 1000U) / ARM_DRAG_VMAX;
-            if (t < ARM_DRAG_MIN_MS) t = ARM_DRAG_MIN_MS;
-            if (t > ARM_DRAG_MAX_MS) t = ARM_DRAG_MAX_MS;
-            ms = t;
-        }
-        if (s_sb.fault)         return ARM_ERR_FAULT;
-        /* 已知离线的轴绝不假装在跟手（在线状态由 1s 轮询维护，刚断线的那 1s 兜不住，
-           靠拖动结束的实名 J 兜底） */
-        if (!s_sb.j[i].online)  return ARM_ERR_NO_RESPONSE;
+        tgt = SB_ClampPos(&s_sb, i, (uint16_t)v);
 
-        /* 每收一帧就刷新静默窗口：拖动期间不再自动轮询，整段总线让给 JD 连发。
-           否则每 1 秒有一轮 25~35ms 的轮询插进来，60ms 一发的目标被堵成
-           「密—疏—密」，舵机就跟着一顿一顿（这不是舵机的问题，是喂帧不均匀）。 */
-        SB_Quiet(&s_sb, ARM_DRAG_QUIET_MS);
-
-        /* 同轴「拖动作业」在途 ⇒ 只改目标（覆盖），不重投、不排队。
-           这是拖动跟手的关键：邮箱里永远只有这一轴的最新位置，60ms 一帧全都能并进去。
-           🔴 seq 也 +1：ArmTask 可能已经用旧 seq 正在发这一帧，收尾时发现 seq 变了
-              就不清 busy，于是下一拍（≤10ms）会把刚覆盖的新目标再发一次 —— 否则
-              覆盖进去的最后一帧会被悄悄丢掉（手感表现为「松手前差一小段」）。
-           ⚠ 实名 $ARM,J 在途（MOVE_ONE）时**不覆盖**：那条正在 arm_wait_job 等自己的
-              seq，改 seq 会让它等超时（2.5×ms+2.5s）后误报 ERR,4。这时回 4，等它 ~150ms 验完，
-              下一帧 JD 自然接上。 */
+        /* 写顺序：目标 → mask → 时间戳（ArmTask 看到 mask 置位时目标一定已是新的）。
+           🔴 实名作业在跑（s_job_busy）就回 4、不登记：否则作业结束后会去追一个
+              几秒前的陈旧目标，变成一次没人要的「幽灵动作」。 */
         primask = __get_PRIMASK();
         __disable_irq();
-        if (s_job_busy && (s_job_kind == ARM_JOB_DRAG) && (s_job_joint == i))
-        {
-            s_job_pos[i] = SB_ClampPos(&s_sb, i, pos[i]);   /* 与投递同一条钳位规则 */
-            s_job_ms = (uint16_t)ms;
-            s_job_seq = s_job_seq + 1U;
-            /* 🔴 代数也要跟着刷新：覆盖进来的这一帧是「STOP 之后才到的新命令」，
-               若留着旧的 s_job_gen，ArmTask 下一拍会判「s_stop_gen != gen」而把它当被中断丢掉，
-               表现为急停后拖第一下不动（虽然下一帧会自愈，但那是靠运气，不是设计）。
-               刷新后 ArmTask 的快照就是当前代数，与「最新值胜出」的语义一致。 */
-            s_job_gen = s_stop_gen;
-            __set_PRIMASK(primask);
-            (void)snprintf(out, out_max, "OK,ARM,JD,%u,%u",
-                           (unsigned)(i + 1U), (unsigned)ms);
-            return ARM_OK;
-        }
+        if (s_job_busy != 0U) { __set_PRIMASK(primask); return ARM_ERR_BUSY; }
+        s_jog_tgt[i] = tgt;
+        s_jog_mask  |= (uint8_t)(1U << i);
+        s_jog_stamp  = HAL_GetTick();
         __set_PRIMASK(primask);
 
-        rc = arm_job_post(ARM_JOB_DRAG, i, pos, (uint16_t)ms, &seq, NULL);
-        if (rc != ARM_OK) return rc;          /* 别的轴在跑 → 4，不抢 */
-        (void)snprintf(out, out_max, "OK,ARM,JD,%u,%u", (unsigned)(i + 1U), (unsigned)ms);
-        return ARM_OK;                        /* 刻意不 arm_wait_job()：拖动不等验证 */
+        (void)snprintf(out, out_max, "OK,ARM,JD,%u,%u", (unsigned)(i + 1U), (unsigned)tgt);
+        return ARM_OK;
     }
 
     /* ---------- 急停：六轴原地停 ----------
@@ -821,21 +1143,44 @@ int ARM_Exec(const char *arg, char *out, uint16_t out_max)
         return ARM_OK;
     }
 
-    /* ---------- 解除暂停 ---------- */
+    /* ---------- 回到上次目标（2026-12-01 重写：取代旧的「解除暂停」） ----------
+     * 🔴 旧实现为什么必须撤：它给每轴发一条 CMD 11 (SERVO_MOVE_START) 就回 OK。
+     *    ① 协议层：幻尔协议里 CMD 11 的唯一作用是「执行 CMD 7 预置的动作」，
+     *       本工程从不下发 CMD 7（servo_bus.h 的 SB_CMD_MOVE_WAIT 只有定义），因此 CMD 11 是空触发；
+     *       CMD 12 (MOVE_STOP) 的语义是「到达即停、停在当前角度」，舵机不会留一个「暂停待续」的状态。
+     *    ② 固件层（更硬）：STOP 会 ++s_stop_gen，ArmTask 当场中止作业并回 ERR,4，流式轨迹已经停发 ——
+     *       「原目标」在固件里不存在了。就算 CMD 11 真能续，舵机也只走完手里最后一帧（≤20ms 行程）。
+     *    ③ 更糟的是 CMD 11 是写命令、无回包：sb_send 的返回值只代表「帧发出去了」，
+     *       六轴全掉线也照样回 OK —— 这是彻底的假成功，比「没效果」更难查。
+     * 现在的语义：以**当前真实位置**为起点，重新规划一段五次多项式轨迹，走回最近一次 POS/HOME 的目标。
+     *    不是「续走原轨迹」：原轨迹已丢弃，且停点可能已经偏出原路径，按当前起点重规划才是稳的。
+     *    时长按剩余距离重算（速度上限 500 单位/s，最小 800ms），不沿用原来那条的 ms ——
+     *    原 ms 对应的是「原起点→目标」，拿它去走一小段会慢得离谱。
+     * 回帧：
+     *    OK,ARM,RESUME,0        没有可恢复的目标（上电后还没发过 POS/HOME），一步没动
+     *    OK,ARM,RESUME,1,<ms>   已走完，<ms> 是按投递前估算的轨迹总时长（±一帧；起点更远时会略长）
+     *    其余错误码与 POS 完全一致：5 锁停 / 6 起点读不到（一帧不发）/ 7 没动 / 4 被再次 STOP 打断或上条还在跑
+     * 🔴 它是**阻塞命令**（常态 ≤3.9s，过温 40% 档 ≈9.2s），上位机的等待必须与 POS 同档。 */
     if (strcmp(sub, "RESUME") == 0)
     {
-        rc = ARM_OK;
-        for (i = 0U; i < SB_JOINT_NUM; i++)
-        {
-            int r = SB_MoveResume(&s_sb, i);
-            if (r != SB_OK) {
-                uint8_t m = arm_map_sb(r);
-                /* 保留第一个错误；「无应答」（6）比「故障」（5）更根本，优先报 */
-                if (rc == ARM_OK || m == ARM_ERR_NO_RESPONSE) rc = (int)m;
-            }
+        uint16_t goal[SB_JOINT_NUM];
+        uint16_t act_ms;
+
+        if (!s_last_goal_valid) {
+            (void)snprintf(out, out_max, "OK,ARM,RESUME,0");
+            return ARM_OK;
         }
+        if (s_sb.fault) return ARM_ERR_FAULT;      /* 锁停期间不许动，与 POS/HOME 同口径 */
+
+        for (i = 0U; i < SB_JOINT_NUM; i++) goal[i] = s_last_goal[i];
+
+        act_ms = arm_profile_limit_ms(800U, goal); /* 距离→时间：不足 800ms 按 800，超速则延长 */
+        rc = arm_job_post(ARM_JOB_MOVE_ALL, 0U, goal, act_ms, &seq, &gen);
+        if (rc != ARM_OK) return rc;               /* 4 = 上一条还在跑，等它收尾再按 */
+
+        rc = arm_wait_job(seq, gen);
         if (rc != ARM_OK) return rc;
-        (void)snprintf(out, out_max, "OK,ARM,RESUME");
+        (void)snprintf(out, out_max, "OK,ARM,RESUME,1,%u", (unsigned)act_ms);
         return ARM_OK;
     }
 

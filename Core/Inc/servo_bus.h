@@ -15,6 +15,7 @@
  *    控制行程 0~1000（240°）；电位器可读范围实际到 ~1200（越程余量 ≈48°，实测最高 1198）；
  *    越过 ~1200 是轨道缺口，回读变成**负数**（0xFFFF = -1，按无符号看就是"6 万多"）。
  *    因此：命令目标统一钳到安全软限位 SB_POS_SAFE_MIN/MAX（10~990）；
+ *    J4 例外：支架结构在 <90 时堵转，SB_J4_POS_MIN=100 单独收紧。
  *    回读按有符号解析：0~1200 是真实读数，负数（缺口）作废、保持上一有效值。
  *
  * ⚠️ 电压域警告：LX-224 非 HV 版工作电压 6~8.4V，严禁挂 11.1V 母线；
@@ -64,8 +65,8 @@ extern "C" {
    OK,POS,475,514,289,677,465,681 —— 整臂摆到完全直立姿态后读回，以该帧为准）。
    J1 475：正前方。
    J2 514：大臂竖直。
-   J3 289：小臂与大臂成直线；前伸到 990 余 701 单位≈168°。
-   J4 677：夹爪与小臂成直线；前倾到 10 余 667 单位≈160°。
+   J3 289：小臂与大臂成直线；前伸到 940 余 651 单位≈156.2°（2026-12-04 实测前伸堵转，上限 990→940）。
+   J4 677：夹爪与小臂成直线；前倾到 100 余 577 单位≈138.5°（<90 会堵转）。
    J5 465：夹爪朝前。
    J6 681：夹爪完全闭合，SB_J6_POS_MAX 与之同值。
    ⚠️ 零位只能用物理换齿位调整，不得用 CMD 17（$ARM,SOFF）写软件偏差：
@@ -80,6 +81,14 @@ extern "C" {
 #define SB_J6_POS_MIN           300U
 #define SB_J6_POS_MAX           681U
 
+/* J3 小臂前伸上限（2026-12-04 实测）：前伸到大臂/小臂折叠死点附近开始堵转，
+   上限由通用 990 收到 940。零位 289 起仍余 651 单位≈156.2°，够抓取与标定用。 */
+#define SB_J3_POS_MAX          940U
+
+/* J4 腕俯仰结构下限（2026-12-03 实测）：支架在 <90 时堵转，软限位收到 100。
+   仍远高于 IK 抓取位 J4≈260，不影响抓取姿态。 */
+#define SB_J4_POS_MIN          100U
+
 /* 协议帧 */
 #define SB_HEAD0                0x55U
 #define SB_HEAD1                0x55U
@@ -90,9 +99,11 @@ extern "C" {
 /* 命令字（幻尔/Lobot 总线协议；CMD1、CMD13 已按 LX-224 手册核对） */
 #define SB_CMD_MOVE                 1U    /* 位置(2B)+时间(2B)，LEN=7，无回包 */
 #define SB_CMD_MOVE_READ            2U    /* 读上次下发的目标 */
-#define SB_CMD_MOVE_WAIT            7U    /* 带等待的移动（阻塞型，一般不用） */
-#define SB_CMD_MOVE_START          11U    /* 解除 STOP 后的暂停 */
-#define SB_CMD_MOVE_STOP           12U    /* 暂停在当前位置 */
+#define SB_CMD_MOVE_WAIT            7U    /* 预置「角度+时间」，收到后**不转**，等 CMD 11 才按预置值匀速走。
+                                              与 CMD 11 合起来 = 两段式同步启动（等价 STS 的 REG WRITE+ACTION）；
+                                              本工程不用：流式轨迹每 20ms 一帧，多一次握手会撑长周期，见 docs 第十一节 5 */
+#define SB_CMD_MOVE_START          11U    /* 启动 CMD 7 预置的动作。⚠ 无预置时是空触发，不能当「恢复/续走」用 */
+#define SB_CMD_MOVE_STOP           12U    /* 立即停、停在当前角度（不保留「暂停待续」状态） */
 #define SB_CMD_ID_WRITE            13U    /* 新 ID(1B)，LEN=4 */
 #define SB_CMD_ID_READ             14U    /* 返回 ID(1B) */
 #define SB_CMD_ANGLE_OFFSET_WRITE  17U    /* 写角度偏差：1B 有符号(±125)，单位 0.24°(1 位置单位)；写 0 即复位。
@@ -128,14 +139,26 @@ extern "C" {
 #define SB_BL_SETTLE_MS        150U    /* 越过目标后的停留，确保到达越过点 */
 #define SB_BL_FINAL_MS         200U    /* 最终反向逼近的小行程时间（约 1° 慢速，落点稳） */
 
-/* ---------------- 温度保护阈值（℃） ---------------- */
-#define SB_T_NORMAL_MAX         60U     /* 正常上限 */
-#define SB_T_HOT                70U     /* 高温：降到 40% 速度 */
+/* ---------------- 温度保护阈值（℃） ----------------
+ * 🔴 2026-12-02 起整体上移 10°：70 以下全速，70 起才开始降档（原为 60 起）。
+ *   70~74 → 70%  |  75~79 → 40%  |  ≥80 → 锁停
+ * 回差各 5°：WARN 退到 65、HOT 退到 70，避免贴着阈值反复跳档。 */
+#define SB_T_NORMAL_MAX         70U     /* 正常上限：低于它全速 */
+#define SB_T_HOT                75U     /* 高温：降到 40% 速度 */
+#define SB_T_WARN_EXIT          65U     /* WARN→NORMAL：比 70 低 5° */
+#define SB_T_HOT_EXIT           70U     /* HOT→WARN：比 75 低 5° */
 #define SB_T_FAULT              80U     /* 故障：锁停，拒绝新动作 */
-#define SB_T_RECOVER            55U     /* 解除阈值（需保持 30s） */
+#define SB_T_RECOVER            55U     /* 故障解除阈值（需保持 30s） */
 #define SB_T_RECOVER_HOLD_MS    30000U
-#define SB_T_BOOT_WARN          55U     /* 自检基线超过此值 = 疑似个体异常 */
-#define SB_T_WRITE_LIMIT        70U     /* 写进舵机内部的过温阈值（永久，慎改） */
+/* 注：没有 SB_T_BOOT_WARN（2026-12-02 删）。它从未被任何代码引用；
+   若以后要做「上电冷态基线异常」检查，阈值应取 65（比降速起点 70 低 5°），
+   而不是原来写的 55 —— 55~69 现在都是正常全速区。 */
+#define SB_T_WRITE_LIMIT        85U     /* 舵机内部过温阈值（CMD 24）的**出厂默认值**。
+                                           本固件从不写这一项，也建议保持出厂 85℃：
+                                           内部阈值一到，舵机是「卸力」—— 臂会直接掉下来；
+                                           而我们的 80℃ 锁停只是停发新目标、仍保持力矩。
+                                           所以要让内部阈值留在 80 之上（85），由固件先接管。
+                                           千万别写 70：那会在刚开始降速时卸力掉臂。 */
 
 /* 降速档位（百分比，参与 MovePos 时间折算） */
 #define SB_SCALE_NORMAL         100U
@@ -198,7 +221,6 @@ typedef struct {
     uint32_t  tick_ms;
     uint32_t  poll_ms;
     uint32_t  vin_ms;
-    uint16_t  quiet_ms;      /* 轮询静默剩量（10ms 递减）：拖动连发期间让出总线，见 SB_Quiet */
 } SB_Handle;
 
 /* ==================== API ==================== */
@@ -207,22 +229,22 @@ void SB_Init(SB_Handle *h);
 void SB_SelfTest(SB_Handle *h, uint32_t duration_ms);
 void SB_Tick10ms(SB_Handle *h);
 
-/* 轮询静默窗口：接下来 ms 毫秒内 SB_Tick10ms 不发起总线上的一轮轮询。
-   存在的理由：一轮轮询是 12~18 帧、持总线锁 25~35ms，而拖动是 60ms 一发 ——
-   恰好每 1s 有一次拖动帧被堵在后面，手感表现为「匀速拖、舵机一顿一顿」。
-   拖动的每一帧都刷新本窗口（ARM_Exec 的 JD 分支里调），松手后 ms 毫秒自动恢复。
-   只停「自动轮询」，$ARM,READ / TEMP / VIN 这些主动查询一律照旧。 */
-void SB_Quiet(SB_Handle *h, uint16_t ms);
+/* 注：没有 SB_Quiet（2026-12-02 删）。
+   它是给旧拖动路径（网页 60ms 连发、每帧一段独立运动）让总线的；现在拖动由
+   arm_robot.c 的 arm_jog_run 在 ArmTask 里连续跑 20ms 帧流，期间根本不会进 SB_Tick10ms，
+   轮询天然让路，这个窗口已经没有任何调用者。 */
 
 int  SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
 /* 快速单点移动：软限位钳位 + 降速折算照做，但**不做背隙补偿、不阻塞**。
-   专给拖动/滑杆这类高频跟随用 —— 背隙补偿要 HAL_Delay(ms+150)，一条就把跟手打断。 */
+   专给拖动跟随用（arm_jog_run 每 20ms 一帧）—— 背隙补偿要 HAL_Delay(ms+150)，
+   一条就把帧流打断。 */
 int  SB_MoveFast(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
 int  SB_MoveAll(SB_Handle *h, const uint16_t pos[SB_JOINT_NUM], uint16_t time_ms);
 int  SB_MoveStop(SB_Handle *h, uint8_t joint);
-int  SB_MoveResume(SB_Handle *h, uint8_t joint);
+/* 注：没有 SB_MoveResume。CMD 11 只能「执行 CMD 7 预置的动作」，单独发是空触发，
+   本工程也不下发 CMD 7；停下来的臂要再动，靠重新下发目标（见 arm_robot.c 的 RESUME 分支）。 */
 
-/* 把目标钳进本关节的合法行程（10~990 安全限位 + 各轴 pos_min/pos_max，J6 为 300~681）。
+/* 把目标钳进本关节的合法行程（10~990 安全限位 + 各轴 pos_min/pos_max，J3 为 10~940、J4 为 100~990、J6 为 300~681）。
    纯算术、不碰总线、不取锁，可以在临界区里调。
    🔴 为什么对外暴露：运动命令的「回读验证」必须拿**钳位后的有效目标**去比。
       否则下发一个超限目标（如 J6 给 800，实际钳到 681）时，舵机按限位正确停住、
@@ -256,7 +278,9 @@ int  SB_WriteAngleOffset(uint8_t id, int8_t offset);
 int  SB_ReadAngleOffset(uint8_t id, int8_t *offset);
 int  SB_ResetAngleOffset(uint8_t id);
 
-/* 把保护阈值写进舵机内部（掉电保存，写错会永久生效，先看手册） */
+/* 把保护阈值写进舵机内部（掉电保存，写错会永久生效，先看手册）
+   ⚠️ 会拒绝 ≤SB_T_FAULT(80) 的值（返回 SB_ERR_PARAM）：内部阈值一旦低于固件锁停点，
+   舵机会在臂还托着负载时「卸力」掉下来。本工程正常不调用，保持出厂 85℃。 */
 int  SB_WriteTempLimit(uint8_t id, uint8_t temp_c);
 int  SB_WriteAngleLimit(uint8_t id, uint16_t min_pos, uint16_t max_pos);  /* 入参自动钳到 10~990 */
 int  SB_WriteVinLimit(uint8_t id, uint16_t min_mv, uint16_t max_mv);

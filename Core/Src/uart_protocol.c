@@ -44,8 +44,8 @@ extern osMutexId_t print_lock;
  *   $CAR,CLRFAULT*XX\r\n             (清堵转故障并重新使能 STBY)
  *   $ARM,POS,475,514,289,677,465,681*XX\r\n   (六轴同步到零位，位置单位 0~1000；J3/J4/J5/J6 为 2026-12-01 第二次换齿位后零位)
  *   $ARM,J,5,500,800*XX\r\n          (只动 J5 到 500，800ms；J5 自动走背隙补偿)
- *   $ARM,JD,5,500*XX\r\n             (拖动专用：只投递目标立即回 OK,ARM,JD,5,200，不验证；
- *                                    同轴在途时覆盖最新值，用于网页滑杆 60ms 连发)
+ *   $ARM,JD,5,500*XX\r\n             (拖动跟随：只登记目标立即回 OK,ARM,JD,5,500，不验证；
+ *                                    固件 20ms 一帧、限速 400 单位/s 跟过去，供网页滑杆)
  *   $ARM,HOME*XX\r\n                 (六轴回零位)
  *   $ARM,READ*XX\r\n                 (回 $OK,POS,p1..p6)
  *   $ARM,TEMP*XX\r\n                 (回 $OK,TEMP,t1..t6，℃)
@@ -53,7 +53,8 @@ extern osMutexId_t print_lock;
  *   $ARM,RAW,3,200*XX\r\n            (回 $OK,RAW,id=,n=,tx=,<hex>：窗口内 RX 上的原始字节，排障用)
  *   $ARM,SOFF,3*XX\r\n               (读 J3 舵机内部角度偏差，回 $OK,SOFF,3,<偏差>)
  *   $ARM,SOFF,3,-125*XX\r\n          (写 J3 角度偏差 -125~125，掉电保存，改完须同步 HOME_POS_LIST 与 pos_zero)
- *   $ARM,STOP*XX\r\n                 (六轴原地停/暂停，$ARM,RESUME 继续)
+ *   $ARM,STOP*XX\r\n                 (六轴原地停，回 $OK,ARM,STOP；**不是**可续走的「暂停」)
+ *   $ARM,RESUME*XX\r\n               (从当前位置重新规划，走回最近一次 POS/HOME 的目标；没有再回 ,0)
  *   $ARM,CLRFAULT*XX\r\n             (清过温锁停，回 $OK,ARM,CLR)
  *   $PROTO,VER*XX\r\n                (回 $OK,PROTO,VER,2 —— 用来确认板子里是 v2 固件)
  *   $PROTO,NC,1*6A\r\n / $PROTO,NC,0*6B\r\n  (免校验总开关：开 / 关，只写 RAM)
@@ -685,12 +686,15 @@ static void cmd_car(const char *arg)
   * @brief  $ARM,<子命令>[,...] —— 转发给 arm_robot.c 的 ARM_Exec。
   *         子命令：POS（六轴同步）/ J（单轴）/ JD（拖动单轴，不验证）/ HOME / STOP / RESUME /
   *                 READ / TEMP / VIN / RAW（原始字节嗅探，排障用）/ SOFF（读写舵机角度偏差）/ CLRFAULT。
-  *         POS/J/HOME 投递作业后等待 ArmTask 回读验证，只有舵机真的动了才回 OK
-  *         （等待 ms+150ms、封顶 3s 后再验一次；不保证已到位 —— 到位看 $ARM,READ），否则回真实错误码
+  *         POS/J/HOME/RESUME 投递作业后等待 ArmTask 回读验证，只有舵机真的动了才回 OK
+  *         （POS/HOME/RESUME 等整段流式轨迹走完；J 等 ms+150ms、封顶 3s 后再验一次；
+  *           不保证已到位 —— 到位看 $ARM,READ），否则回真实错误码
   *         （6=总线无应答 7=在线但没动，见 arm_robot.h）；
-  *         JD 是拖拽专用：只投递目标立即回 OK，不等验证，同轴在途时覆盖最新值
-  *         —— 它的 OK 只代表「目标已并入邮箱」，不代表动过。
-  *         STOP/RESUME/READ/TEMP/VIN 在本任务里短阻塞执行（READ 六轴全超时最坏约 200ms，
+  *         RESUME 是「从当前位置重新规划、走回最近一次 POS/HOME 的目标」，**不是**续走被打断的轨迹
+  *         （STOP 已把那条作业作废），所以它和 POS 一样会阻塞数秒，别当短命令用。
+  *         JD 是拖动跟随：只登记目标、立即回 OK，不等验证；运动由 ArmTask 按
+  *         20ms 节拍、400 单位/s 上限生成 —— 它的 OK 只代表「目标已登记」，不代表动过。
+  *         STOP/READ/TEMP/VIN 在本任务里短阻塞执行（READ 六轴全超时最坏约 200ms，
   *         常态每轴 1~2ms），靠 servo_bus 内部的 arm_bus_lock 与 ArmTask 串行化，不会抢 UART 丢帧。
   *         ARM_Exec 返回非 0 时按统一错误码回 $ERR,<code>。
   *         回帧的 *CK 由 proto_send_frame 自动追加，手工调试可以整帧不写校验。
