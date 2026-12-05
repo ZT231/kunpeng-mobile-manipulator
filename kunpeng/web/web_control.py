@@ -9,7 +9,7 @@
 
 帧格式与固件一致：$<CMD>[,<ARG>...]*<CK><CR><LF>，CK 为 $ 与 * 之间所有字节的 XOR（2 位大写十六进制）
 机械臂命令已迁 $ARM 协议（$ARM,POS/$ARM,READ/$ARM,J/$ARM,JD/$ARM,HOME/$ARM,STOP/$ARM,RESUME）。
-其中 $ARM,JD 只给滑杆拖动用（不验证、同轴覆盖目标），松手仍发实名 $ARM,J 要真实结果。
+其中 $ARM,JD 只给滑杆拖动用：只登记目标、不验证，运动由固件按 20ms 节拍限速跟随。
 
 依赖：
   pip install flask pyserial
@@ -35,8 +35,9 @@ PING/$ARM 完全独立。所以页面怎么改都不会影响已经跑通的控�
 ESP32-S3 替代（语音+联网），此处 wifi / tcp-server 模式仅作旧项目兼容保留，新项目请走 serial。
 2026-11-12 起：串口号可整段省略 —— 自动探测 /dev/serial/by-id/usb-1a86_*（CH341 稳定别名），
 所以 CH341 被 USB 复位、编号在 ttyUSB0/ttyUSB1 之间来回翻都不影响，启动时也会自动连接。
-位置范围已对齐固件 servo_bus.h 的总线舵机软限位（J1~J5 暂用驱动安全限位 10~990 占位，
-J6 为 2026-12-01 换齿位后实测 300~681：全张=300、全闭=681、零位=完全闭合）。
+位置范围已对齐固件 servo_bus.h 的总线舵机软限位（J1/J2/J5 暂用驱动安全限位 10~990 占位，J3 已按 2026-12-04 实测收到 940；
+J4 因支架结构实测下限 100，低于 90 会堵转；J6 为 2026-12-01 换齿位后实测 300~681：
+全张=300、全闭=681、零位=完全闭合）。
 """
 
 import argparse
@@ -82,15 +83,17 @@ JOINT_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6"]
 #    写 J3 +125 / J4 -125 后两次断电重启都被清零，该命令只写 RAM、不落 EEPROM。
 #    现所有轴偏差保持 0（J5 历史 -10 除外），零位一律靠物理换齿位得到。
 #    ⚠️ J6 全闭 681（实测），软限位与之同值，否则零位会被钳掉。
-#    ⚠️ 第二次换齿位把余量挪到了伸展侧：J3 前伸 701 单位≈168°，J4 前倾 667 单位≈160°。
-#    J1/J2/J5 仍用驱动安全限位 10~990 占位（servo_bus.h SB_POS_SAFE_MIN/MAX），装车实测后收紧。
+#    ⚠️ 第二次换齿位把余量挪到了伸展侧：J3 前伸 651 单位≈156.2°（2026-12-04 上限收到 940），J4 前倾 667 单位≈160°。
+#    J1/J2/J5 仍用驱动安全限位 10~990 占位（servo_bus.h SB_POS_SAFE_MIN/MAX），装车实测后收紧；J3 已按实测收到 940。
+#    J4 例外：支架结构在 <90 时堵转，2026-12-03 实测把下限收到 100；100~990 与固件
+#    servo_bus.c 的 j[3].pos_min=SB_J4_POS_MIN 同口径。
 POS_RANGES = [
     (10, 990, 475),   # J1 底座回转（零位 475 = 正前方，2026-11-30 二次修正；软限位待实测）
     (10, 990, 514),   # J2 大臂（零位 514 = 竖直；软限位待实测）
-    (10, 990, 289),   # J3 小臂（零位 289 = 与大臂成直线；前伸余量 701 单位≈168°）
-    (10, 990, 677),   # J4 腕俯仰（零位 677 = 与小臂成直线；前倾余量 667 单位≈160°）
-                      #   ⚠️ 这里必须留到 10：IK 的抓取位算出来 J4≈260（前倾约 100°），下限收到 425 会把
-                      #   抓取姿态直接钳掉。手柄 gp_teleop 的 J4 lo=425 只是遥控时的防撞保守值，不用于 IK 下发。
+    (10, 940, 289),   # J3 小臂（零位 289 = 与大臂成直线；2026-12-04 前伸堵转实测，上限收到 940，余 651 单位≈156.2°）
+    (100, 990, 677),  # J4 腕俯仰（零位 677 = 与小臂成直线；前倾到 100 余 577 单位≈138.5°）
+                      #   ⚠️ 下限 100 是结构硬约束：<90 会堵转。IK 抓取位 J4≈260 仍远高于 100。
+                      #   手柄 gp_teleop 的 J4 lo=425 只是遥控防撞保守值，不用于 IK 下发。
     (10, 990, 465),   # J5 腕回转（零位 465 = 夹爪朝前）
     (300, 681, 681),  # J6 夹爪（实测：全张=300，全闭=681；零位=完全闭合）
 ]
@@ -126,16 +129,30 @@ _TARGET_TAG = ""           # 最近一次更新目标的时间戳文本，方便
 # ---------------------------------------------------------------------------
 _IK = None                 # ArmIK 实例；None = 未就绪
 _IK_ERROR = ""             # 未就绪原因，给页面看
+# 工具姿态常量（不是标定值）：J5 夹爪朝向、J6 抓取时闭合。
+# 🔴 2026-12-03 整段删除「画面→桌面」手工映射 span_x/span_y/center_x/center_y/z：
+#    旧值 30 / 22.5 / 0 / 18 / 2 无实测出处，且 z=2.0 是基座系高度、与当时桌面口径 −0.50cm 差 2.5cm（历史；现测桌面 −0.67cm）。
+#    点选现在只走眼在手（深度定 3D + 手眼 X），没有深度就拒绝，不再用平面假设计算坐标。
 _IK_MAP = {
-    "span_x": 30.0,        # 画面宽度对应工作台多少 cm（手工标定，非相机内参）
-    "span_y": 22.5,        # 画面高度对应工作台多少 cm（4:3 时约 span_x*3/4）
-    "center_x": 0.0,       # 画面中心对应的工作台 x（cm）
-    "center_y": 18.0,      # 画面中心对应的工作台 y（cm），正前方
-    "z": 2.0,              # 抓取高度 cm（默认值，深度相机/前端可覆盖）
-    "tilt": 0.0,           # 夹爪前倾角（度），0 = 垂直向下
-    "claw": 0.0,           # J6 夹爪开合（度），0 = 闭合
-    "wrist": 0.0,          # J5 夹爪朝向（度）
+    "wrist": 0.0,          # J5 夹爪朝向（度），0 = 正前方
+    "claw": 0.0,           # J6 夹爪（度），0 → 位置 681（全闭）
 }
+
+# 观察位（固定姿态，一键回到）：J2 后仰 + J3 前伸 + J4 前倾，夹爪半张（J6=360）。
+# 2026-12-03 实机标定，不是估算：
+#   目标 [475,620,430,104,470,360]；实际回读 [475,620,429,104,471,360]（J4=104，离下限 100 留 4 单位）。
+#   arm_ik.positions_to_solve_angles → J1 0.0°, J2 25.44°, J3 −8.40°, J4 34.08°, J5 1.20°, J6 77.04°；
+#   tilt_from_positions = 34.08°；forward() → 爪尖 (x≈−0.79, y=6.95, z=17.42) cm。
+#   1920×1080 实拍质量门（handeye_collect --verify-only / --sweep）：
+#     J4=104 时 40/40 角点、27/27 marker、四边最小余量 221px、重投影 RMS 0.17px → 通过；
+#     J4=106/108 时板底离夹爪只剩 19/17px → 不通过；J4=102/104 是通过窗口的两档，取 104 留余量。
+#   J2 扫描：600/620 通过（620 时余量 216px），640 只剩 8px → 不通过；J3 固定在 430。
+# 为什么不是 45°：45° 候选 [475,650,430,120,470,360] 虽然 40/40 角点，但板底离夹爪 −41px；
+#   旧 45° 臂姿 + 开爪 [475,514,289,114,465,360] 更是 −123px。34.08° 的 221px 才是能过质量门的实测解。
+# 省力：J4 力臂上界 L3·sin34.08° = 9.59cm，比 45° 的 12.09cm 小 20.7%；
+#   J3 角 −8.40°，重力力臂 L2·|sin(−8.40°)| = 1.90cm（不是零位时的 0，但很小）。
+OBSERVE_TILT_DEG = 34.08
+OBSERVE_POSITIONS = [475, 620, 430, 104, 470, 360]
 
 
 def init_ik(ik_dir):
@@ -155,65 +172,47 @@ def init_ik(ik_dir):
         return False
 
 
-def pixel_to_table(u, v, w, h):
-    """像素 (u,v) -> 工作台 (x,y) cm。
+# 🔴 2026-12-03 删除 pixel_to_table() / solve_to_positions()：
+#   它们是「5 个手工常量 + 假设拍照姿态固定」的平面退化解，换任何姿态立刻失真。
+#   现在像素 → 3D 只有一条路：_pick_by_eye()（深度 + 手眼 X）。留着它就是留一条
+#   「看起来能算、其实拿旧常量」的假算路，见总表第 16 组与方案 §5 ⑤。
 
-    大白话：把画面按比例铺到桌面上，中心对准 (center_x, center_y)，
-    往右 x 变大、往上 y 变大（正前方）。这是「平面约束单目定位」的退化解，
-    z 由外部给定，不是相机测出来的。
-    规范定义：已知 Z=const 的平面，用线性比例（单应性矩阵的仿射近似）把像素
-    反投影到该平面；无相机内参与畸变校正，只适合固定视角的桌面示意。
-    """
-    if not w or not h:
-        raise ValueError("图像尺寸为空，等画面 LIVE 后再取点")
-    x = _IK_MAP["center_x"] + (float(u) / float(w) - 0.5) * _IK_MAP["span_x"]
-    y = _IK_MAP["center_y"] + (0.5 - float(v) / float(h)) * _IK_MAP["span_y"]
-    return x, y
-
-
-def solve_to_positions(x, y):
-    """工作台 (x,y) -> 6 路位置，并裁到固件软限位 POS_RANGES。
-
-    返回 (positions, clamped)：clamped 列出被裁的关节，供页面提示「目标超出可达范围」。
-    为什么 Python 侧也裁一遍：固件 arm_robot 也会做软限位钳位，但那是静默裁剪；
-    这边显式裁并回报，人才能知道 IK 解其实越界了，而不是以为「算得很准」。
-    """
-    if _IK is None:
-        raise RuntimeError(_IK_ERROR or "逆解模块未就绪")
-    angles = _IK.solve(x, y, z=_IK_MAP["z"], wrist=_IK_MAP["wrist"],
-                       claw=_IK_MAP["claw"], tilt=_IK_MAP["tilt"])
-    raw = _IK.to_positions(angles)
-    positions, clamped = [], []
-    for i, p in enumerate(raw):
-        lo, hi, _ = POS_RANGES[i]
-        q = max(lo, min(hi, int(p)))
-        if q != int(p):
-            clamped.append(JOINT_NAMES[i])
-        positions.append(q)
-    return positions, clamped
 
 
 # ---------------------------------------------------------------------------
-# A+ 方案：眼在手定位（手眼矩阵 X 的真正消费者，可选功能）
+# A+ 方案：眼在手定位（手眼矩阵 X 的真正消费者）
 #
 # ① 用了什么语法：模块级可选 import（try/except ImportError）+ 全局配置字典
 #    + 惰性加载（第一次用到才读 JSON，避免启动时因文件缺失拖慢/拖垮服务）。
-# ② 为什么这么设计：A 方案的 pixel_to_table() 是「5 个手工常量 + 假设拍照姿态固定」
-#    的退化解，换任何姿态立刻失真。眼在手链路用「内参 K + 手眼矩阵 X + 当前关节角」
-#    算出真正的射线-平面交点，这才对得起「相机装在臂末端」的硬件事实。
-#    但它是新算路，必须能一键关掉回退到旧映射，否则一旦 X 是坏的，
-#    连原本能用的点选功能也一起废掉 —— 所以做成 --eye-in-hand 显式开启。
+# ② 为什么这么设计：像素 → 3D 只保留一条算路 ——「内参 K + 手眼矩阵 X + 当前关节角
+#    + 该像素实测深度」。2026-12-03 起旧的平面映射（5 个手工常量）已整段删除，
+#    没有深度就明确拒绝，不再给出「看似精确、实则拿旧常量」的坐标。
 # ③ 不这么写会怎样：默认开启 + X 是占位数据 = 页面给出看似精确、实则错的坐标，
 #    比明确报错更危险；而硬 import 会让缺 numpy 的板子连 5000 都起不来。
+#    X 的占位/有效状态由 CalibData.flag_text() 显示在页面上，不靠人记。
 # ---------------------------------------------------------------------------
 _EYE = None                # EyeInHandLocalizer 实例；None = 未启用
 # J3 参考值（仅用于提示，不阻断下发）：历史上 826 以上出现过落不到位的情况，
 # 但同一固件 838→841、840→正常，说明那不是硬限位。真正该拦的是"目标低于桌面"，
 # 见 TIP_MIN_Z。这条留作信息阈值，别再把合法位姿挡掉。
-J3_MECH_MAX = 820
-# 抓取点允许的最低高度（cm，基座系，桌面 z≈0）。夹爪指厚约 6~8mm，留这点余量，
-# 低于它就是拿夹爪往桌面上砸。
-TIP_MIN_Z = 0.8
+# 🔴 这个数与零位强耦合：旧零位口径是 820，2026-12-01 换齿位后 J3 零位 516→289，
+#    同一物理位置的新读数是 820 − 227 = 593。改零位不跟着改这里，提示会永远不触发。
+J3_MECH_MAX = 593
+# 桌面高度（cm，基座系）。🔴 2026-12-04 机械臂改到小车顶板后：
+# 桌面 → 安装面 = 119.5mm，所以桌面 = −11.95cm（参数表 v3 §1 z_table）。
+# 这是**唯一来源**：X-11 绝对高度门也从它读（见 init_eye_in_hand），
+# 不许再在门口写死 −0.67 —— 那个值会让装车后的每一份 X 都误报差 10cm。
+# 点选默认不用它：深度拿不到就拒绝，避免把 19mm 方块顶面当成桌面。
+TABLE_Z_CM = -11.95
+# 抓取点允许的最低高度（cm，基座系）。
+# 🔴 必须**由 TABLE_Z_CM 推导**，不能再写绝对值（2026-12-06 静态复查发现）：
+#    原来写死 TIP_MIN_Z = 0.8，注释里还写着"桌面在 −0.67，所以 0.8 = 离桌 1.47cm"——
+#    装车后桌面已经是 −11.95，于是**桌上任何一次点选都满足 z < 0.8**，
+#    被 hard_warn 判成"会撞桌面"，/api/ik/solve 一律拒绝下发。
+#    这就是典型的"改了主常量、忘了跟着改派生常量"。
+# 取值：桌面 + 1.5mm（夹爪指片厚 6~8mm，但指片是水平/向上延伸的，
+#    真正会先碰桌的是爪尖本身；1.5mm 与 eye_servo.TIP_Z_MIN_CM 保持一致）。
+TIP_MIN_Z = TABLE_Z_CM + 0.15
 _EYE_ERROR = ""            # 未启用原因，给页面看
 _EYE_INFO = {              # 给页面显示的元数据（是否占位、文件路径等）
     "enabled": False,
@@ -222,7 +221,7 @@ _EYE_INFO = {              # 给页面显示的元数据（是否占位、文件
     "x_path": "",
     "k_path": "",
 }
-_EYE_PLANE_Z = None        # 抓取平面高度 cm；None = 用 _IK_MAP["z"]（默认 2.0，深度相机可覆盖）
+_EYE_PLANE_Z = None        # 平面高度 cm；None = TABLE_Z_CM（装车后 −11.95，仅离线/兜底用）
 
 # 定位径向系统偏差修正系数。**默认 1.0 = 不修正**，只留作「实测有残余偏差时」的临时旋钮。
 #
@@ -239,18 +238,39 @@ _EYE_PLANE_Z = None        # 抓取平面高度 cm；None = 用 _IK_MAP["z"]（�
 # ⚠️ 只修径向、**不修横向**：横向偏差属于手眼 X 旋转 / J1 比例，别拿 k 去凑。
 _EYE_RADIAL_K = 1.0
 
+# 径向平移偏置（cm），沿方位角向外为正、向内(往 J1 方向)为负。
+#
+# 🔴 2026-12-03 清零：旧值 -0.50 是 2026-12-02 在**当时那套相机安装 + 当时那份 X**
+#   上实抓出来的（正前方 y≈13cm 抓 19mm 红块，只吃到前缘，用户现场判定往后 0.5cm）。
+#   现在相机已拆装、旧 19 站 X 整体作废，本轮要从零重标 —— 这个 -0.50 的适用前提没了，
+#   再留着就是「拿旧安装的平移去修新安装」。总表 E-03 已标「⛔ 清零重测」，代码照此执行。
+#
+# 重标 X 后若仍测出稳定的径向系统偏差（同一姿态多点、钢尺/靶标对照），再用
+#   --radial-bias 或请求字段 radial_bias 临时给值；一次标定只对一套「相机安装角 +
+#   臂长 + 抓取平面高度」有效，任何一项变了都要重测。
+_EYE_RADIAL_BIAS_CM = 0.0
 
-def _radial_fix_xy(x, y, k):
-    """把工作台坐标沿径向按系数 k 缩放，方位角保持不变。
 
-    只改半径、不改方向：偏差来自「光轴俯仰角错了 δ」，射线沿自身方向前后滑，
-    横向（方位角）几乎不动。所以径向缩放是"照着物理原因开的药"，
+def _radial_fix_xy(x, y, k, bias_cm=0.0):
+    """把工作台坐标沿径向缩放 k、再平移 bias_cm，方位角保持不变。
+
+    只改半径、不改方向：偏差来自「光轴俯仰角错了 δ」时射线沿自身方向前后滑，
+    横向（方位角）几乎不动。所以径向修正才是"照着物理原因开的药"，
     而不是随手在 x/y 上各乘一个数。
+
+    k    ：比例项，修「越远偏得越多」的那种误差（俯仰角、径向标定系数）。
+    bias ：常数项，修「不管多远都偏同样多」的那种误差（基座系整体平移、
+           手眼标定看不见的那部分）。两者物理起因不同，必须分开给。
     """
     r = math.hypot(x, y)
-    if r < 1e-9 or abs(k - 1.0) < 1e-9:
+    if r < 1e-9:
         return x, y
-    return x * k, y * k
+    r_new = r * k + float(bias_cm)
+    if r_new <= 0.0:
+        # 偏置把点推到底座后面去了 —— 物理上无意义，按"不动"处理并让上层拒绝
+        return x, y
+    s = r_new / r
+    return x * s, y * s
 
 
 
@@ -259,13 +279,54 @@ def init_eye_in_hand(robot_dir, x_path, k_path, plane_z=None):
 
     大白话：给程序装上"会算 3D 的两只眼睛"，装不上就明确说装不上，别硬撑。
     规范定义：惰性构造 EyeInHandLocalizer（含 CalibData + Kinematics），
-             失败降级不影响原有 pixel_to_table 通路。
+             失败只让「点选」不可用，不影响已跑通的 PING/$ARM/视频/检测框链路。
     """
     global _EYE, _EYE_ERROR, _EYE_PLANE_Z
     d = os.path.expanduser(robot_dir or "~/kunpeng_vision")
     xp = os.path.expanduser(x_path or os.path.join(d, "handeye_X.json"))
     kp = os.path.expanduser(k_path or os.path.join(d, "camera_intrinsics.json"))
     _EYE_INFO.update(x_path=xp, k_path=kp)
+    if not os.path.exists(xp):
+        # 2026-12-03 相机拆装：旧 19 站 X 已归档为 handeye_X.作废-旧19站-20261202.json。
+        # 没有活动 X 就绝不启用点选 —— 宁可整块报「未标定」，也不拿旧安装的矩阵算坐标。
+        _EYE = None
+        _EYE_ERROR = ("手眼 X 未标定：%s 不存在（旧 X 已作废归档）。"
+                      "先跑 handeye_collect.py --from-json ... --write 生成新 X。" % xp)
+        _EYE_INFO.update(enabled=False, placeholder=False, flag="")
+        return False
+    _x11_dz = None
+    try:
+        # X-11 绝对高度门：统计五项（std/dev/rot/holdout/reproj）全过，只说明
+        # 「各站自洽」，不说明靶标在基座系里的绝对高度对。2026-12-03 的 12 站解
+        # 把平铺桌面的靶标重建到 z=-2.99cm，而当时桌面复测 -0.67cm，差 -2.33cm；
+        # 这种 X 一旦点选，抓取会整体低 2.3cm。所以在这里直接拒绝，而不是等
+        # 操作者记得「别点」。
+        # 🔴 2026-12-05：参考面必须用 TABLE_Z_CM（装车后 −11.95），不许写死 −0.67。
+        #    以前门口写死 −0.67，装车后每一份 X 都误报差 10.5cm（真差其实是 7.7mm）。
+        #    判据已从 0.2cm 放宽到 1.0cm（见下），7.7mm 那笔账见参数表 v3 §5/§11。
+        import json as _json
+        with open(xp, "r", encoding="utf-8") as _f:
+            _meta = _json.load(_f)
+        _z = (_meta.get("target_pose_in_base") or {}).get("center_m", [None, None, None])[2]
+        if _z is not None:
+            _dz_cm = (float(_z) - TABLE_Z_CM / 100.0) * 100.0
+            _x11_dz = _dz_cm
+            # 🔴 2026-12-05 改判：0.2cm 是旧口径（当时桌面≈安装面、H 可信）。
+            # 装车后 H 与 X.t_z 完全简并（参数表 v3 §1），桌面又相对基座倾斜 1.2~1.9°，
+            # 所以这个差里混着「H 偏大 / 桌面倾斜 / X.t_z 偏」三样东西，分不开（一方程三未知）。
+            # 且两种主要可能都不影响抓取：H 的常数偏置在「相机算目标→IK 执行」里一阶自抵消；
+            # 桌面倾斜时板确实就在那个高度，重建是对的。⇒ 它不能当「X 错」的门。
+            # 改成 1.0cm 异常上限：超过才拦；0.2~1.0 放行，把数值记进 /api/ik/eye 供人看。
+            # 真正判 X 对不对看留一（旋转中位 0.114° / 平移中位 0.554mm）与板面法线 1.195°。
+            if abs(_dz_cm) > 1.0:
+                _EYE = None
+                _EYE_ERROR = ("手眼 X 的 X-11 高度差超 1.0cm 硬上限：靶标重建 z=%.3fcm，"
+                              "桌面 %.2fcm，差 %+.3fcm；禁止点选/抓取，先查 H/桌面/X。" %
+                              (float(_z) * 100.0, TABLE_Z_CM, _dz_cm))
+                _EYE_INFO.update(enabled=False, placeholder=False, flag="")
+                return False
+    except Exception:
+        pass
     try:
         if d not in sys.path:
             sys.path.insert(0, d)
@@ -278,7 +339,7 @@ def init_eye_in_hand(robot_dir, x_path, k_path, plane_z=None):
         _EYE_ERROR = ""
         _EYE_PLANE_Z = float(plane_z) if plane_z is not None else None
         _EYE_INFO.update(enabled=True, placeholder=cal.placeholder,
-                         flag=cal.flag_text())
+                         flag=cal.flag_text(), x11_dz_cm=_x11_dz)
         return True
     except Exception as e:
         _EYE = None
@@ -302,17 +363,33 @@ def make_frame(payload: str) -> bytes:
     return ("$%s*%02X\r\n" % (payload, ck)).encode("ascii")
 
 
-# 拖动类命令（$ARM,JD 拖动中 / $ARM,J 收尾）走 fire 只写不读，其回帧会迟到，
+# 拖动命令（$ARM,JD）走 fire 只写不读，其回帧会迟到，
 # 可能排在下一条命令的应答前面。send() 若不剔除，会把「J1 动成功」当成「POS 下发成功」。
 #   注意 "OK,ARM,J," 与 "OK,ARM,JD," 互不为前缀（第 10 个字符是 ',' 还是 'D'），
 #   两者处理不同（见 _reply_matches）：JD 的回帧只由「同一轴号的 JD 命令」认，
 #   J 的回帧只由「同一轴号的实名 J 命令」认。
-_MOVE_CMDS = ("ARM,POS", "ARM,J", "ARM,HOME")   # 走「回读验证、需长超时」的运动命令（ARM,JD 被 "ARM,J" 前缀覆盖）
-# 运动命令的应答上限（具体取值见 _cmd_timeout）。固件要先「等舵机走完」再回读验证才回帧：
-#   等待 = ms+150ms（封顶 3s），验证六轴每轴最坏 30ms ⇒ 最坏约 3.9s（HOME/POS 默认参数约 2.1s）。
-#   4s 会正好贴在上限上，随便一个慢轴就误报「应答超时」，所以给 6s。
+_MOVE_CMDS = ("ARM,POS", "ARM,J", "ARM,HOME", "ARM,RESUME")   # 走「回读验证、需长超时」的运动命令（ARM,JD 被 "ARM,J" 前缀覆盖）
+# 运动命令的应答上限（具体取值见 _cmd_timeout）。
+#   · $ARM,J：固件等 ms+150ms（封顶 3s）后回读验证，六轴最坏 6×30ms ⇒ 约 3.9s；给 6s。
+#   · $ARM,POS / $ARM,HOME：2026-12-01 起固件改成**流式五次多项式轨迹**（每 20ms 一帧），
+#     协议任务要等整段轨迹走完才回帧。名义时长 = max(请求 ms, 速度校核下限)，
+#     速度上限 500 单位/s ⇒ 980 单位满行程 = 3.68s，再加 150ms 尾段与六轴回读。
+#     撞上过温 40% 降档时，帧周期与帧 time 同步放大 2.5× ⇒ 最坏 3.68×2.5+0.6 ≈ 9.8s。
+#     6s 已经盖不住（会「臂还在走、上位机先弃权」报假超时；那条迟到的 OK,ARM,POS
+#     还可能被下一条 POS 认成自己的结果 —— 假成功比超时危险得多）。见 _POS_* 三个常量。
 # $ARM,J,5 的背隙两段式还要再等 ms，所以它按 ms 单独放长。
 _MOVE_TIMEOUT_S = 6.0
+# POS/HOME 的等待：名义最坏 3.7s × 最坏降档 2.5 倍 + 尾段/回读余量。
+_POS_NOMINAL_WORST_S = 3.7
+_POS_SCALE_WORST = 2.5
+_POS_MARGIN_S = 0.6
+# $ARM,RESUME 单独一档：它**不带 ms**，没法像 POS 那样按显式毫秒放宽，而最坏行程与 POS 相同
+# （980 单位满行程 → 3.675s，×2.5 降档 ≈9.19s，+150ms 尾段 +六轴回读 ≈9.5s），
+# 9.85s 只剩 ~0.3s 余量；而起读位置可能落在软限位之外（sb_pos_valid 的有效窗 0~1200，
+# 最坏跨 1190 单位 ⇒ ≈11.5s），那一档 9.85s 会先弃权（臂还在走、上位机报超时）。
+# 所以固定给 12s，与语音网关的 HTTP_TIMEOUT_MOVE_S 同值。放宽只影响「固件真卡死」时的报错延迟，
+# 急停 $ARM,STOP 走 cmd_urgent 不排这把锁，等久了也不耽误停。
+_RESUME_TIMEOUT_S = 12.0
 # $ARM,J,5 的上位机等待必须 ≥ 固件自己的等待，否则「臂还在走、固件还没回」时上位机先弃权，
 # 报出一个假的「应答超时」。固件那次等待是 ms 按**最坏 40% 过温降速档**折算（2.5×ms）+ 固定余量，
 # 所以这里同样取 2.5 倍，再补 2.5s（覆盖固件自身的超时上限 2.5×ms+2.5s）。
@@ -324,7 +401,10 @@ def _cmd_timeout(payload: str) -> float:
     """一条命令该等多久，三个 Host 类共用这一份口径（以前三处各写一遍，改一处会漏两处）。
 
     · 查询/其它命令：600ms（正常应答 10~50ms，60 倍余量足够）
-    · 运动命令：4s（要等固件回读验证；POS/HOME 约 350~450ms）
+    · $ARM,J（非 J5）：6s（ms+150ms 封顶 3s，再等六轴回读验证）
+    · $ARM,POS / $ARM,HOME：按「名义最坏 3.7s × 过温 2.5 倍 + 0.6s」给，约 9.8s
+      （流式轨迹要等整段走完；详见上方 _POS_* 的说明）
+    · $ARM,RESUME：固定 12s（它不带 ms，没法按显式毫秒放宽；最坏 ≈11.5s，见 _RESUME_TIMEOUT_S）
     · $ARM,J,5：固件在 SB_MovePos 里**先走越过段、再 HAL_Delay(ms+150)、再反向逼近**，
       回帧时刻 ≈ ms + 150ms（常温档）。ms 一过 ~3.8s，4s 就不够；撞上过温降档还要 ×2.5。
       这里按「固件最坏耗时」给，宁可等久一点，也不许把「正在走」误报成「超时」。
@@ -340,11 +420,22 @@ def _cmd_timeout(payload: str) -> float:
         except ValueError:
             ms = 500
         t = max(t, ms / 1000.0 * _J5_SCALE_WORST + _J5_BL_MARGIN_S)
+    elif len(parts) >= 2 and parts[0] == "ARM" and parts[1] == "RESUME":
+        t = max(t, _RESUME_TIMEOUT_S)        # 不带 ms，固定 12s（理由见 _RESUME_TIMEOUT_S）
+    elif len(parts) >= 2 and parts[0] == "ARM" and parts[1] in ("POS", "HOME"):
+        ms = 0
+        if len(parts) >= 9:                  # ARM,POS,p1..p6,<ms>
+            try:
+                ms = int(parts[8])
+            except ValueError:
+                ms = 0
+        nominal = max(ms / 1000.0, _POS_NOMINAL_WORST_S)
+        t = max(t, nominal * _POS_SCALE_WORST + _POS_MARGIN_S)
     return t
 
 
 _REAL_J_PAYLOAD_RE  = re.compile(r"^ARM,J,(\d+)(?:,|$)")         # 实名 J 命令：ARM,J,<轴>,<位>[,<ms>]
-_REAL_JD_PAYLOAD_RE = re.compile(r"^ARM,JD,(\d+)(?:,|$)")        # 拖动命令：ARM,JD,<轴>,<位>[,<ms>]
+_REAL_JD_PAYLOAD_RE = re.compile(r"^ARM,JD,(\d+)(?:,|$)")        # 拖动命令：ARM,JD,<轴>,<位>（只登记目标，不带 ms）
 
 # 每条命令唯一可能收到的 $OK,... 应答前缀（对固件 proto_send_frame / ARM_Exec 的实测回帧逐条抄下）。
 # 前缀按**字段边界**比（见 _starts_field），所以 "OK,ARM,HOME" 不会被 "OK,ARM,HOMEBAKE" 蒙混。
@@ -356,7 +447,7 @@ _OK_BY_PAYLOAD = {
     "ARM,POS":       ("OK,ARM,POS",),       # $ARM,POS,...   → $OK,ARM,POS,<ms>
     "ARM,HOME":      ("OK,ARM,HOME",),      # $ARM,HOME      → $OK,ARM,HOME,<ms>
     "ARM,STOP":      ("OK,ARM,STOP",),      # $ARM,STOP      → $OK,ARM,STOP
-    "ARM,RESUME":    ("OK,ARM,RESUME",),    # $ARM,RESUME    → $OK,ARM,RESUME
+    "ARM,RESUME":    ("OK,ARM,RESUME",),    # $ARM,RESUME    → $OK,ARM,RESUME,1,<ms>（走完）/ ,0（没有可恢复的目标）
     "ARM,CLRFAULT":  ("OK,ARM,CLR",),        # $ARM,CLRFAULT  → $OK,ARM,CLR
     # 底盘/协议类里带「专属数据前缀」的几条
     "CAR,ODOM":      ("OK,ODOM",),          # $CAR,ODOM      → $OK,ODOM,x,y,yaw,online
@@ -445,7 +536,7 @@ def _reply_matches(line: str, payload: str) -> bool:
       见过 v2 之后一律不认并提示一次 —— 那说明是别的设备/旧进程发的。
     · `ARM,J,<轴>` / `ARM,JD,<轴>`：轴号必须一致（`OK,ARM,J,4,…` 不能当成 `ARM,J,5` 的答案）。
       拖动的回帧是 `OK,ARM,JD,<轴>,…`，第 9 个字符是 'D' —— 结构上就不可能被实名 `OK,ARM,J,<轴>`
-      认领，哪怕它正好排在松手那条 $ARM,J 的回帧之前。轴号校验防的是「另一条轴的 J 回帧」。
+      认领，哪怕它正好排在别人那条 `$ARM,J` 的回帧之前。轴号校验防的是「另一条轴的 J 回帧」。
     · 其余命令按 _OK_BY_PAYLOAD 查表（前缀 + 字段边界；值写 "OK" 表示只可能回裸 OK）。
       表里没有的命令（舵机直控、临时调试命令等）在「形态合法」的前提下放行，不给未知命令添堵。
       注意这条宽松规则能成立，靠的就是 v2 的形态闸：固件里所有应答都以 OK/ERR 开头。
@@ -686,16 +777,9 @@ class _CmdLockMixin:
         finally:
             self.cmd_lock.release()
 
-    def cmd_busy(self):
-        """现在是否有别的命令正占着「等回帧」的门（运动命令在跑 / 轮询在读）。
-
-        拖动帧用它来**主动不发**：臂动作期间固件对普通命令一律回 $ERR,4（不排队、不执行），
-        发出去也是白占一个发送槽和一次回帧窗口，日志还会一秒十几条「忙」。
-        🔴 注意：回帧归属已经由协议 v2 的 `$ERR,<code>,<回显>` 根治，
-           跳过这一帧**不是为了防误认**，纯粹是不发无效帧。60ms 一帧、松手还会补
-           最终值，跳一帧对跟手几乎无感。
-        """
-        return self.cmd_lock.locked()
+    # 注：没有 cmd_busy()（2026-12-02 删）。它只服务「拖动帧有人等回帧就不发」那套逻辑，
+    # 而那条逻辑 2026-11-28 就已撤销（拖动改为一律 fire，见 api_cmd 的拖动分支），
+    # 之后它再没有任何调用者。留着一个没人调的方法只会误导后来者。
 
     def cmd_urgent(self, payload):
         """急停专用：**不排 cmd_lock**，只把字节写出去，不等回帧。
@@ -1013,7 +1097,7 @@ class TcpHost(_CmdLockMixin):
                            % int(timeout * 1000))
 
     def fire(self, payload):
-        """只写不等应答：拖动每 60ms 一发，等应答会卡住跟手（回帧留给 send 剔除）。"""
+        """只写不等应答：拖动每 45ms 一发，等应答会卡住跟手（回帧留给 send 剔除）。"""
         with self.wlock:
             self._write(payload)
 
@@ -1404,7 +1488,7 @@ app = Flask(__name__)
 #          LogRecord 的 getMessage() 返回 bool，粒度是消息级、不改变 level，
 #          故启动 banner（INFO）、开发服务器 WARNING、真错误（ERROR）都保留。
 class _NoAccessLog(logging.Filter):
-    """前端 1s 轮询 /api/state + 拖动 60ms 节流发 $ARM,JD，会把终端刷满
+    """前端 1s 轮询 /api/state + 拖动 45ms 节流发 $ARM,JD，会把终端刷满
     "POST /api/... 200"；这里只丢这一类访问日志，其余原样打印。"""
 
     def filter(self, record):
@@ -1451,21 +1535,9 @@ PAGE = r"""
   .ok{background:#1d4a2e;color:#b6ffcf;border-color:#2c6b44;}
   .bad{background:#4a1d1d;color:#ffb8b8;border-color:#7a3030;}
   .g{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}
-  /* 标定参数：每个输入框上方挂一行常驻中文标签。为什么不用 placeholder 就算了——
-     页面启动时 /api/ik/config 会把数值回填进 value，placeholder 就再也不显示了，
-     只剩 5 个裸数字，根本看不出哪个是 span_x、哪个是 center_y。 */
-  .cf{display:flex;flex-direction:column;gap:4px;min-width:0;}
-  .cf label{font-size:11px;color:var(--muted);line-height:1.35;font-weight:400;}
-  .cf label b{color:var(--tx);font-weight:600;}
-  .cf input{width:100%;box-sizing:border-box;min-width:0;flex:none;}
   /* 标定预设：整块常驻，不折叠。列表用滚动区限高，组多了也不把页面撑长。 */
   .pbox{margin-top:10px;padding-top:9px;border-top:1px dashed var(--line);}
   .pbox .ph{font-size:12px;color:var(--muted);}
-  .plist{max-height:168px;overflow-y:auto;margin-top:8px;}
-  .prow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;margin-bottom:6px;border:1px solid var(--line);border-radius:8px;cursor:pointer;}
-  .prow:hover{background:#1a2240;}
-  .prow b{font-size:12px;font-weight:500;}
-  .prow .pn{font-size:11px;color:#6f7aa0;margin-top:2px;}
   .vwrap{position:relative;aspect-ratio:16/9;background:#070b14;border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
   .vwrap img{width:100%;height:100%;object-fit:fill;display:block;}
   .vph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:13px;text-align:center;padding:20px;}
@@ -1490,7 +1562,7 @@ PAGE = r"""
   .jname{font-size:13px;font-weight:600;}
   .jlim{font-size:11px;color:var(--muted);}
   .jval{font-family:ui-monospace,Menlo,monospace;font-size:16px;color:var(--ac);}
-  /* 每轴温度/电压状态：颜色直接对固件的温度档位（60/70/80），不用人去记阈值 */
+  /* 每轴温度/电压状态：颜色直接对固件的温度档位（70/75/80），不用人去记阈值 */
   .jstat{font-size:11px;font-family:ui-monospace,Menlo,monospace;color:var(--muted);
          margin-bottom:6px;font-variant-numeric:tabular-nums;}
   .jstat.t-ok{color:#5fd08a;}
@@ -1561,7 +1633,7 @@ PAGE = r"""
     </section>
 
     <section class="panel">
-      <h2><span>A 方案 · 点选抓取（开环）</span><span class="tip">平面约束单目定位，不是真 3D</span></h2>
+      <h2><span>眼在手 · 点选抓取</span><span class="tip">深度定 3D · 手眼 X · 闭环下发</span></h2>
       <div class="row">
         <label style="font-size:12px;display:flex;align-items:center;gap:6px;flex:none;color:#c3cbe8">
           <input type="checkbox" id="ikPickOn" style="flex:none;width:auto"> 允许点击画面取点
@@ -1569,8 +1641,9 @@ PAGE = r"""
         <span class="pill warn" id="ikState">检测中…</span>
       </div>
       <div style="font-size:11px;color:#ffc37a;margin-top:8px;line-height:1.6">
-        ⚠ 只做「像素 → 桌面平面 → 逆解 → 位置」，没有深度相机、没有力控、没有关节回读。
-        确认下发会让<b>六路舵机同时运动</b>，请先确认臂周围无人、无障碍物。
+        ⚠ 点击点用<b>该像素的实测深度</b>定 3D，再经手眼矩阵 X 变换到基座系求逆解；
+        取不到深度会直接拒绝，<b>不再用平面假设</b>。确认下发是六路关节空间闭环（回读补偿），
+        舵机会同时运动，请先确认臂周围无人、无障碍物。
       </div>
       <div class="row" style="margin-top:8px">
         <button class="sm" id="btnIkDry" onclick="ikSolve(false)" disabled>① 试算（不动臂）</button>
@@ -1579,43 +1652,18 @@ PAGE = r"""
       </div>
       <div id="ikOut" style="font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.7;color:#a9c6e8;margin-top:9px;white-space:pre-wrap">(未取点)</div>
       <div class="pbox">
-        <div class="ph">画面 → 桌面 标定参数（现场调，改完点「保存参数」生效）</div>
+        <div class="ph">观察位（J2 后仰 + J3 前伸 + J4 前倾 + 夹爪半张）</div>
         <div class="tip" style="margin-top:8px;line-height:1.6">
-          大白话：这 5 个数是给「点击画面取点」用的一把尺子 —— 告诉网页整幅画面对应桌面多宽多高、中心在哪、抓取高度多少；
-          点一下画面才能把像素换成厘米，再交给逆解算六路位置。属平面约束单目定位，<b>不是真 3D</b>。
-        </div>
-        <div class="g" style="margin-top:8px">
-          <div class="cf">
-            <label for="ik_span_x"><b>span_x</b> · 画面宽 = 桌面宽 (cm)</label>
-            <input type="text" id="ik_span_x" placeholder="如 16" title="画面宽度对应工作台多少 cm；必须 > 0，太大则画面左右两侧超出臂展">
-          </div>
-          <div class="cf">
-            <label for="ik_span_y"><b>span_y</b> · 画面高 = 桌面高 (cm)</label>
-            <input type="text" id="ik_span_y" placeholder="如 12" title="画面高度对应工作台多少 cm；必须 > 0，4:3 画面约为 span_x 的 3/4">
-          </div>
-          <div class="cf">
-            <label for="ik_center_x"><b>center_x</b> · 画面中心桌面 x (cm)</label>
-            <input type="text" id="ik_center_x" placeholder="如 0" title="画面中心对应的工作台 x 坐标；相机正对底座时填 0，正值向右">
-          </div>
-          <div class="cf">
-            <label for="ik_center_y"><b>center_y</b> · 画面中心桌面 y (cm) · 正前方</label>
-            <input type="text" id="ik_center_y" placeholder="如 14" title="画面中心对应的工作台 y 坐标（臂的正前方距离）；太大会让画面上半超出 L1+L2=23.55cm 臂展">
-          </div>
-          <div class="cf">
-            <label for="ik_z"><b>z</b> · 抓取高度 (cm)</label>
-            <input type="text" id="ik_z" placeholder="如 2" title="抓取高度 cm（深度相机可给）">
-          </div>
+          目标 <b>[475,620,430,104,470,360]</b>；实测 tilt <b>34.08°</b>，爪尖 (−0.79, 6.95, 17.42)cm。
+          J3 角 −8.40°，重力力臂 L2·|sin(−8.40°)| = 1.90cm；J4 力臂上界 L3·sin34.08° = 9.59cm，
+          比 45° 的 12.09cm 小 20.7%。1920 实拍 40/40 角点、四边最小余量 221px、重投影 0.17px。
+          相机标称视野 83.5°×53.3°（由 1920×1080 内参算出）；改任一关节后必须重跑
+          <code>handeye_collect.py --verify-only</code>，不能按旧 45° 的余量推算。
         </div>
         <div class="row" style="margin-top:8px">
-          <button class="sm" onclick="ikSaveCalib()">保存参数</button>
-          <span class="tip" id="ikCalibTip"></span>
+          <button class="sm ac" onclick="goObserve()">回到观察位</button>
+          <span class="tip" id="obsTip"></span>
         </div>
-        <div class="row" style="margin-top:10px">
-          <input type="text" id="ikPresetName" placeholder="给这组起个名字，如 观察位A" style="flex:1;min-width:120px">
-          <button class="sm" onclick="ikPresetSave()">存为预设</button>
-        </div>
-        <div class="ph" style="margin-top:9px">已保存的参数组（<span id="ikPresetCount">0</span>）· 点一行即切换生效，行尾可删除</div>
-        <div class="plist" id="ikPresetList"></div>
       </div>
     </section>
 
@@ -1676,7 +1724,7 @@ PAGE = r"""
         <button onclick="apiRaw('ARM,J,6,681')">夹爪闭合 681</button>
         <button class="ok" onclick="autoInit()">六轴回零位</button>
         <button onclick="api('ARM,STOP')" title="运动中也能停：固件在臂动作期间每 20ms 泵一次队列，收到 STOP 后 ~20ms 内下发六轴停帧（这一条不等回帧，要确认请再发一次）">停止</button>
-        <button onclick="api('ARM,RESUME')">继续</button>
+        <button onclick="resumeArm()" title="从当前位置重新规划轨迹，走回最近一次六轴 POS/HOME 的目标。不是「续走」被打断的那条轨迹（那条已随 STOP 作废）；上电后没发过 POS/HOME 则不动，回 OK,ARM,RESUME,0">回到上次目标</button>
       </div>
     </section>
   </div>
@@ -1734,7 +1782,7 @@ function log(s){
 }
 
 async function doCmd(payload, opts){
-  // 拖动是 60ms 一发、fire 不等应答：照常打日志会把日志区刷爆（每秒十几条空 resp），
+  // 拖动是 45ms 一发、fire 不等应答：照常打日志会把日志区刷爆（每秒十几条空 resp），
   // 反而看不到真正重要的错误。所以拖动静默，但**失败照样报**。
   const quiet = !!(opts && opts.drag);
   if(!quiet) log('>> '+payload);
@@ -1757,59 +1805,48 @@ async function doCmd(payload, opts){
 function api(payload){ doCmd(payload); }
 function apiRaw(payload){ doCmd(payload); }
 
-// 拖动实时跟随：固定间隔节流，连续拖动也每 ~60ms 至少发一次最新值。
+// 「回到上次目标」：$ARM,RESUME 现在是一条**整段流式轨迹**（从当前位置重新规划，走回上次 POS/HOME 的目标），
+// 固件阻塞到走完才回帧，所以要 await，不能像急停那样发完就不管（否则等待口径与日志都对不上）。
+// 回 `OK,ARM,RESUME,0` = 上电后还没发过 POS/HOME，没有目标可回 —— 这一句必须说破：
+// 旧固件对这个场景回的就是一句 OK，臂一步没动却显示成功（2026-12-01 更正，见 docs 第十一节 7）。
+async function resumeArm(){
+  const r=await doCmd('ARM,RESUME');
+  if(r==='OK,ARM,RESUME,0') log('⚠ 没有可恢复的目标：上电后还没发过 POS/HOME（单轴点动不算）');
+}
+
+// 拖动实时跟随：45ms 一帧，**只发目标**，插补在固件里（2026-12-02 改成跟随模式）。
 // dragAt[i] 记「这路滑杆最后一次被拖的时间」，给下面 syncPulses() 判断要不要跳过回填。
 //
-// 🔴 拖动必须走 $ARM,JD（不验证），不能走 $ARM,J（回读验证）：
-//    $ARM,J 每条要占固件协议任务 450~600ms（settle = ms+150，再逐轴回读验证），
-//    而这整段时间里固件只放行 ARM,STOP / CAR / PING，对一切 $ARM,JD 回 ERR,4 ——
-//    下一次拖动的前半秒被整段冻住，手感就是「一拖一顿」。
-//    JD 只投递目标、立即回，同轴在途时直接覆盖，所以 60ms 一帧能全部进得去。
-const dragTimers={}, dragBusy={}, dragNext={}, dragAt={}, lastSent={}, convSeq={}, convTimers={};
-function sendDrag(i,v){ lastSent[i]=v; dragNext[i]=null; doCmd('ARM,JD,'+(i+1)+','+v, {drag:true}); }
+// 🔴 为什么不能像以前那样「每 60ms 发一段 60ms 的运动」：
+//    那样每一帧都是一次完整的起停 —— 0 加速到 400 单位/s 再刹到 0，一秒 16.7 次；
+//    而实际周期 = 60ms + HTTP/串口往返，舵机 60ms 就到了、然后站着等下一帧，
+//    每次静止负载都顺着 15 单位齿隙落一下、下一段再撞过去（肉眼就是抖）。
+//    这活必须由固件按固定节拍做：$ARM,JD 只登记目标，固件 20ms 一帧、限速 400 单位/s
+//    连续逼近，每帧 time = 帧周期，速度不归零 —— 和已经验证不抖的 $ARM,POS 同一条路径。
+//    网页发多快只影响「目标新不新」，不影响顺不顺。
+//
+// 松手：只补发一次最终值，剩下的距离固件自己走完（静默 250ms 且到位才退出跟随）。
+const dragTimers={}, dragBusy={}, dragNext={}, dragAt={}, lastSent={};
+function sendDrag(i,v){
+  if(lastSent[i]===v) return;      // 同一个值不重复发（oninput 偶发重复、松手补发会撞上）
+  lastSent[i]=v;
+  dragNext[i]=null;
+  doCmd('ARM,JD,'+(i+1)+','+v, {drag:true});
+}
 function drag(i,el){
-  convSeq[i]=(convSeq[i]||0)+1;    // 手又动了：作废上一条收敛链
-  clearTimeout(convTimers[i]); convTimers[i]=null;
   tag('v'+i, el.value);
   dragNext[i]=el.value;            // 记住最新目标
-  dragAt[i]=Date.now();           // 正在拖：1s 状态回填先别覆盖这路
-  if(dragBusy[i]) return;          // 上次发送的 60ms 窗口还没到
+  dragAt[i]=Date.now();            // 正在拖：1s 状态回填先别覆盖这路
+  if(dragBusy[i]) return;          // 上一个 45ms 窗口还没到
   dragBusy[i]=true;
   sendDrag(i, dragNext[i]);
   dragTimers[i]=setTimeout(()=>{   // 窗口结束：放行下一次，并补发遗漏的最新值
     dragBusy[i]=false;
     if(dragNext[i]!=null) sendDrag(i, dragNext[i]);
-  }, 60);
+  }, 45);
 }
 
 const DRAG_HOLD_MS = 800;         // 拖动结束后这段时间内，1s 回填先绕开这路
-
-/* 松手收敛：**不再补实名 $ARM,J，改成继续用 JD 把最终值喂到位**（2026-11-28 定案）。
- * 为什么必须去掉实名 J：
- *   它是唯一会「阻塞协议任务」的命令（settle = ms+150，再逐轴回读验证，450~600ms），
- *   而阻塞期间固件对一切 $ARM,JD 回 ERR,4 —— 下一次拖动的头半秒整段冻住。
- *   实测日志：`>> ARM,J,1,444` / `<< OK` 500ms 后，紧接着的 464/484/504 全是「发一条冻半秒」。
- * 为什么可以去掉：
- *   ① JD 自己就能报「这轴是不是活的」——固件对已判离线的轴直接回 ERR,6，前端照样打红字；
- *   ② 真实位置由 1s 一次的 $ARM,READ 回填，那才是「到底在哪」的唯一权威，比 J 的事后验证更直接；
- *   ③ 收尾不需要 J 来「要答案」，只需要把最后一段位移补齐。
- * 为什么需要补：固件对单帧位移钳在 ARM_DRAG_STEP_MAX(24) 单位（限速），手快时松手那一刻
- *   臂还差一大段。这里按差值算帧数、每 60ms 补发同一个最终值，每帧推进 24，直到补够。
- *   J 的验证功能若要，随时点「读位置」按钮，走的是显式 $ARM,READ。 */
-function converge(i, target){
-  const my = (convSeq[i]||0) + 1;
-  convSeq[i] = my;
-  const prev = (lastSent[i]==null) ? target : lastSent[i];
-  const gap = Math.abs(target - prev);
-  let n = Math.ceil(gap / 24) + 1;      // 每帧最多推进 24 单位
-  if (n > 16) n = 16;                   // 封顶 16 帧 ≈ 1 秒，再远就是异常跳变
-  (function tick(){
-    if (convSeq[i] !== my || n <= 0) return;
-    n--;
-    sendDrag(i, target);
-    convTimers[i] = setTimeout(tick, 60);
-  })();
-}
 
 // ⚠️ 这里以前是 bug 高发点：原来 onchange 里只写 clearTimeout(dragTimers[i])，
 //    而 dragBusy[i] 只有在定时器回调里才会被置回 false。定时器一被清掉，
@@ -1822,7 +1859,7 @@ function endDrag(i,el){
   dragBusy[i]=false;
   dragNext[i]=null;
   dragAt[i]=Date.now();
-  converge(i, +el.value);          // 用 JD 补齐最后一段，绝不发实名 J
+  sendDrag(i, +el.value);          // 补发最终值：最后一个窗口里被节流吞掉的那一帧
 }
 
 // 读实际位置回填界面（HOME/$ARM 后滑杆位置与实际一致）
@@ -1853,6 +1890,12 @@ function fillPulses(positions){
 }
 
 async function syncPulses(){
+  // 🔴 拖动中（含松手后 DRAG_HOLD_MS 内）整条轮询先停（2026-12-02）：
+  //    /api/state 会发 $ARM,READ，六个舵机轮流回话要占 15~30ms 总线，正好插进固件
+  //    20ms 的跟随帧之间 → 每秒一次「顿一下」，肉眼就是残余抖动。
+  //    拖动时滑杆归用户、本就不需要回填；停这一两拍，松手 0.8s 后自动恢复。
+  const now0=Date.now();
+  for(let i=0;i<6;i++){ if(dragAt[i] && now0-dragAt[i] < DRAG_HOLD_MS) return; }
   // 🔴 不再用 `if(!connected) return` 把轮询掐掉（2026-11-28 修正）：
   //    后端启动即连串口，前端却要等用户点按钮才置 connected —— 结果页面明明能控制、
   //    状态灯却一直红着、滑杆永远停在 HTML 默认值（J1 显示 10 就是这么来的）。
@@ -1876,7 +1919,7 @@ async function syncPulses(){
     pollFailN++;
     if(pollFailN>=3 && msg!==lastPollErr){ lastPollErr=msg; log('⚠ 位置回读失败（滑杆先显示目标值）。'
       +'注意：固件对「已判离线」的轴会直接拒掉拖动帧（$ARM,JD 回 ERR,6），'
-      +'所以回读没恢复前，拖滑杆不会跟手、只在松手后动 —— 先查 STM32 PB11 ← 转接板 RX 这根收线。'); }
+      +'所以回读没恢复前，拖滑杆不会跟手（JD 对离线轴回 ERR,6，一帧都不发）—— 先查 STM32 PB11 ← 转接板 RX 这根收线。'); }
   } else if(r&&r.ok===false){
     // busy=true：后端在给一条正在等回帧的运动命令让路（正常现象，不是链路故障）——不写日志
     if(r.busy) return;
@@ -1895,7 +1938,8 @@ async function syncPulses(){
     if(msg!==lastPollErr){ lastPollErr=msg; log('✗ 状态轮询失败：'+msg); }
   }
 }
-// 每 1s 轮询实际位置，保证界面始终跟真机一致（不受「有没有点过连接」影响）
+// 每 1s 轮询实际位置，保证界面始终跟真机一致（不受「有没有点过连接」影响）；
+// 拖动期间由函数开头那段提前 return 让路，避免与固件跟随帧抢总线。
 setInterval(syncPulses, 1000);
 
 // 🔴 开页即向后台要一次真实链路状态（2026-11-28）：服务启动时就已经连好串口，
@@ -1933,19 +1977,51 @@ async function toggleConn(){
   else { log('✗ 连接失败：'+(r?r.error:'未知')); setConn(false,'未连接：'+(r?r.error:'')); }
 }
 
-function step(i,d){
-  const s=document.getElementById('s'+i);
-  let v=parseInt(s.value)+d;
-  v=Math.max(parseInt(s.min),Math.min(parseInt(s.max),v));
-  s.value=v; tag('v'+i,v);
-  // 🔴 步进按钮也不能直接发实名 $ARM,J（2026-11-28 修正）：
-  //    连点 10 下就是 10 条「堵住总线 600ms」的命令排队，臂在追一串过期目标 ——
-  //    和滚轮微调是同一个病。走拖动那条路：JD 覆盖式、60ms 节流、永远只认最新目标，
-  //    endDrag 再按差值补几帧 JD 把最后一段走完（连点也不会堆积）。
-  drag(i, s);
-  endDrag(i, s);
+// 按键平滑：走 $ARM,POS 的五次多项式流式轨迹，不再用「一帧 JD 目标」或「一帧 $ARM,J」。
+// 2026-12-03 实测根因：
+//   · 滑杆每 45ms 发一次 ARM,JD 目标，固件 20ms 节拍连续逼近，所以丝滑；
+//   · ±20 按键只发一帧 JD，20 单位在 400 单位/s 下约 50ms 就走完，起停是一次冲击；
+//   · 「初始位」走 ARM,J，固件按 600 单位/s、最短 300ms 直接走，也是一次速度阶跃。
+// 现改成和 /api/move、观察位同一条已实机验证的 POS 流式轨迹；时间按 8ms/单位估，
+// 夹在 600~2000ms，固件还会按 ARM_POS_VMAX=500 单位/s 再校核下限。
+// 2026-12-03 复核：旧注释「6ms/单位、350~1200ms」是上一版残留，已按 step() 实际公式改正。
+let posBusy = false;
+function smoothTo(i, v, ms) {
+  if (posBusy) return false;                 // 一次只发一条 POS，避免连点排队
+  const t = [];
+  for (let k = 0; k < 6; k++) t.push(parseInt(document.getElementById('s' + k).value, 10));
+  t[i] = v;
+  const s = document.getElementById('s' + i);
+  s.value = v; tag('v' + i, v);
+  posBusy = true;
+  // 固件对 $ARM,POS 是「先回 OK、再按 ms 走五次多项式」，HTTP 返回时臂还在动。
+  // 所以 posBusy 不能一拿到应答就释放，要按住 ms+200ms；否则连点会把多条
+  // POS 排进固件队列，听起来又变回「窜一下」。600ms 的 +20 实际按住 800ms。
+  const holdMs = Math.max(0, Number(ms) || 0) + 200;
+  doCmd('ARM,POS,' + t.join(',') + ',' + ms).finally(function () {
+    setTimeout(function () { posBusy = false; }, holdMs);
+  });
+  return true;
 }
-function goInit(i){ api('ARM,J,'+(i+1)+','+({{inits|tojson}})[i]); }
+function step(i, d) {
+  const s = document.getElementById('s' + i);
+  const cur = parseInt(s.value, 10);
+  let v = cur + d;
+  v = Math.max(parseInt(s.min), Math.min(parseInt(s.max), v));
+  // 最小 600ms、每单位 8ms：20 单位 = 600ms（峰值约 62 单位/s，约为滑杆跟手速度的 1/6）；
+  // 旧 350ms 对 20 单位峰值仍有 107 单位/s，听起来仍是「窜一下」。
+  const ms = Math.max(600, Math.min(2000, Math.round(Math.abs(v - cur) * 8)));
+  smoothTo(i, v, ms);
+}
+function goInit(i) {
+  const s = document.getElementById('s' + i);
+  const cur = parseInt(s.value, 10);
+  const v = ({{ inits|tojson }})[i];
+  // 回初始位行程通常 100~300 单位，给足 800ms 起步、10ms/单位、上限 2500ms；
+  // 目的不是慢，而是把起停加速度压到和滑杆同一量级。
+  const ms = Math.max(800, Math.min(2500, Math.round(Math.abs(v - cur) * 10)));
+  smoothTo(i, v, ms);
+}
 
 async function autoInit(){
   await doCmd('ARM,HOME');
@@ -1986,7 +2062,7 @@ doCmd = function (payload, opts) {
   const m = /^ARM,(?:JD|J),(\d),(\d+)/.exec(payload);   // JD 拖动也要记目标，否则遥测面板显示滞后
   if (m) stat.targets[+m[1] - 1] = +m[2];
   const modeText = payload === 'STOP' || payload === 'ARM,STOP' ? '急停'
-                 : payload === 'RESUME' || payload === 'ARM,RESUME' ? '已恢复'
+                 : payload === 'ARM,RESUME' ? '回上次目标'
                  : '指令态';
   tag('pillMode', modeText);
   return _doCmd0(payload, opts);
@@ -2060,7 +2136,7 @@ document.getElementById('cmdIn').addEventListener('keydown', function (e) {
   if (e.key === 'Enter') { e.preventDefault(); sendCmdIn(); }
 });
 
-// 摄像头预览开关：UVC 设备独占，标定 collect 跑起来之前必须把 /dev/video* 让出去
+// 摄像头预览开关：相机是独占设备，标定 collect 跑起来之前必须先释放（--orbbec 下也是同一台 Gemini E）
 // 🔴 初值不能硬写 true：服务端重启后 _CAM 可能根本没建起来（索引错、设备被占），
 // 按钮却显示「预览：开」，第一次点下去反而发出 on:false。真相只有一个，从 /api/config 拿。
 let camPrevOn = false;
@@ -2068,12 +2144,15 @@ function syncCamBtn() {
   document.getElementById('btnCamPrev').textContent = '预览：' + (camPrevOn ? '开' : '关');
 }
 
-// 六轴温度 / 电压状态条：3 秒一轮，服务端还有 2 秒缓存，实际总线占用很低。
-// 不做拖动特判 —— 拖动期间总线被 JD 占着，后端会回 busy，这一拍自然跳过。
+// 六轴温度 / 电压状态条：3 秒一轮，服务端还有 2 秒缓存，平时总线占用很低。
+// 🔴 拖动期间先停（2026-12-02）：TEMP+VIN 要 12 次总线往返（30~60ms），落在固件
+//    20ms 跟随帧中间就是一次明显卡顿。拖动时状态条暂不刷新，松手后下一拍照常。
 // 带在途判断：重试后一次请求可能要 3s 以上，别让下一页请求叠着上一页跑。
 let servoInFlight = false;
 async function pollServo() {
   if (servoInFlight) return;
+  const now0 = Date.now();
+  for (let i = 0; i < 6; i++) { if (dragAt[i] && now0 - dragAt[i] < DRAG_HOLD_MS) return; }
   servoInFlight = true;
   try {
     const r = await post('/api/servo', {});
@@ -2084,11 +2163,12 @@ async function pollServo() {
       if (!el) continue;
       const t = (T && T[i] !== undefined) ? T[i] : null;
       const v = (V && V[i] !== undefined) ? V[i] : null;
+      // 阈值与固件 servo_bus.h 一致（2026-12-02 起 70 才降速）：70~74 → 70%，75~79 → 40%，≥80 锁停
       let cls = '', tag = '';
       if (t !== null) {
         if (t >= 80) { cls = 't-lock'; tag = ' 锁停'; }
-        else if (t >= 70) { cls = 't-hot'; tag = ' 40%速'; }
-        else if (t >= 60) { cls = 't-warn'; tag = ' 70%速'; }
+        else if (t >= 75) { cls = 't-hot'; tag = ' 40%速'; }
+        else if (t >= 70) { cls = 't-warn'; tag = ' 70%速'; }
         else { cls = 't-ok'; }
       }
       el.className = 'jstat ' + cls;
@@ -2227,18 +2307,21 @@ fetch('/api/config').then(function (r) { return r.json(); }).then(function (c) {
 });
 
 // =========================================================================
-// A 方案：点击画面取点 -> 试算 -> 确认下发（和上面的控制链路零耦合）
+// 眼在手：点击画面取点 -> 深度 3D -> 试算 -> 关节空间闭环下发
 //
 // ① 用了什么语法：addEventListener('click') + getBoundingClientRect() 坐标换算 +
 //    async/await + 模块级状态变量（ikPoint / ikLast / ikReady / ikPickOn）。
 // ② 为什么这么设计：取点默认关闭（checkbox），试算与下发拆成两个按钮并二次 confirm，
 //    因为六路舵机会同时运动；且 <img> 被 object-fit:fill 拉伸过，必须用
 //    「显示矩形 → 原始分辨率」的比例换算，不能拿 e.offsetX 直接当像素坐标。
+//    2026-12-03 起后端只走「深度 + 手眼 X」，旧的 5 个平面常量与预设整段删除；
+//    浏览器里遗留的旧预设键在启动时清掉，避免有人再照着旧数调。
 // ③ 不这么写会怎样：误点一下画面臂就猛甩；或画面被拉伸后取点整体偏移，
 //    逆解算出的 (x,y) 全错，还误以为 IK 不准。
 // =========================================================================
 
 const IK_NAMES = {{names|tojson}};     // 和后端的 JOINT_NAMES 用同一份数据
+const OBSERVE_POSITIONS = {{observe|tojson}};   // 后端 OBSERVE_POSITIONS，同一份数据
 let ikReady = false, ikPickOn = false, ikPoint = null, ikLast = null;
 
 function tagIk(s) { document.getElementById('ikOut').textContent = s; }
@@ -2298,7 +2381,7 @@ async function ikSolve(apply) {
   if (r.applied) {
     s += '\n已下发：ARM,POS,' + r.positions.join(',') + '\n固件应答：' + (r.resp || '(空)') + '\n';
     if (r.state_positions && r.state_positions.length === 6)
-      s += '$ARM,READ 瞬时值：' + r.state_positions.join(',') + '\n  → ' + r.state_note + '\n';
+      s += '$ARM,READ 瞬时值：' + r.state_positions.join(',') + '\n  → ' + (r.note || '') + '\n';
     s += r.note;
   } else {
     s += '\n【仅试算，未下发】确认无误后再点「② 确认下发」。';
@@ -2317,137 +2400,27 @@ function ikClear() {
   document.getElementById('btnIkApply').disabled = true;
 }
 
-async function ikSaveCalib() {
-  const keys = ['span_x', 'span_y', 'center_x', 'center_y', 'z'];
-  const body = {};
-  for (const k of keys) {
-    const val = parseFloat(document.getElementById('ik_' + k).value);
-    if (!isFinite(val)) { tag('ikCalibTip', '✗ ' + k + ' 不是数字'); return; }
-    body[k] = val;
-  }
-  const r = await post('/api/ik/calib', body);
+// 观察位：J2 后仰 + J3 前伸 + J4 前倾（数值来自后端 OBSERVE_POSITIONS，实机 sweep/verify 标定）
+async function goObserve() {
+  if (!connected) { log('⚠ 串口未连接，先点「连接」'); return; }
+  if (!confirm('回到观察位？\n目标位置：' + OBSERVE_POSITIONS.join(', ')
+      + '\n\n整臂会从当前姿态走到观察位（J2 后仰、J3 前伸、J4 前倾、夹爪半张），'
+      + '六路舵机同时运动，请确认臂周围无人、无障碍物。')) return;
+  tag('obsTip', '下发中…');
+  const r = await post('/api/move', { positions: OBSERVE_POSITIONS });
   if (r && r.ok) {
-    tag('ikCalibTip', '✓ 已保存 ' + r.changed.length + ' 项，重新试算即生效');
-    log('画面→桌面标定参数已更新：' + JSON.stringify(body));
+    tag('obsTip', '✓ 已到位');
+    log('观察位到位：' + (r.got ? r.got.join(',') : '') + '（' + r.tries + ' 次收敛）');
   } else {
-    tag('ikCalibTip', '✗ ' + (r ? r.error : '请求失败'));
+    const msg = (r && r.error) || '请求失败';
+    tag('obsTip', '✗ ' + msg);
+    log('✗ 观察位下发失败：' + msg);
   }
 }
 
-// ---- 标定参数预设：人工保存 / 点一行切换 / 随时删除 ----
-// 存在浏览器 localStorage：刷新页面、重启 5000 服务都还在。
-// 注意 _IK_MAP 在 Flask 进程内存，重启后仍回默认 30/22.5/0/18/2，
-// 这时点一下已保存的预设即可一键恢复，不用手填 5 个数。
-var IK_PRESET_KEY = 'web_control_ik_presets_v1';
-var IK_KEYS = ['span_x', 'span_y', 'center_x', 'center_y', 'z'];
-
-function ikEscape(s) {
-  return String(s).replace(/[&<>"']/g, function (c) {
-    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-  });
-}
-
-function ikPresetLoad() {
-  try {
-    var arr = JSON.parse(localStorage.getItem(IK_PRESET_KEY) || '[]');
-    return Object.prototype.toString.call(arr) === '[object Array]' ? arr : [];
-  } catch (e) { return []; }
-}
-
-function ikPresetWrite(arr) {
-  try {
-    localStorage.setItem(IK_PRESET_KEY, JSON.stringify(arr));
-    return true;
-  } catch (e) {
-    tag('ikCalibTip', '✗ 浏览器存储不可用：' + e.message);
-    return false;
-  }
-}
-
-function ikReadFive() {
-  var body = {};
-  for (var i = 0; i < IK_KEYS.length; i++) {
-    var k = IK_KEYS[i];
-    var v = parseFloat(document.getElementById('ik_' + k).value);
-    if (!isFinite(v)) { tag('ikCalibTip', '✗ ' + k + ' 不是数字'); return null; }
-    body[k] = v;
-  }
-  return body;
-}
-
-function ikPresetRender() {
-  var arr = ikPresetLoad();
-  var box = document.getElementById('ikPresetList');
-  if (!box) return;
-  tag('ikPresetCount', arr.length);
-  if (!arr.length) {
-    box.innerHTML = '<div class="tip">还没有预设：填好上面 5 个数、起个名字，点「存为预设」。</div>';
-    return;
-  }
-  var html = '';
-  for (var i = 0; i < arr.length; i++) {
-    var m = arr[i].map || {};
-    var nums = [];
-    for (var j = 0; j < IK_KEYS.length; j++) { nums.push(m[IK_KEYS[j]]); }
-    html += '<div class="prow" onclick="ikPresetApply(' + i + ')">'
-          + '<div><b>' + ikEscape(arr[i].name) + '</b>'
-          + '<div class="pn">' + nums.join(' / ') + ' cm</div></div>'
-          + '<button class="sm" onclick="event.stopPropagation();ikPresetDelete(' + i + ')">删除</button>'
-          + '</div>';
-  }
-  box.innerHTML = html;
-}
-
-function ikPresetSave() {
-  var body = ikReadFive();
-  if (!body) return;
-  var name = (document.getElementById('ikPresetName').value || '').trim();
-  if (!name) { tag('ikCalibTip', '✗ 先给这组起个名字'); return; }
-  var arr = ikPresetLoad();
-  var hit = -1;
-  for (var i = 0; i < arr.length; i++) { if (arr[i].name === name) { hit = i; break; } }
-  var item = { name: name, map: body, ts: new Date().toLocaleString() };
-  if (hit >= 0) { arr[hit] = item; } else { arr.push(item); }
-  if (!ikPresetWrite(arr)) return;
-  document.getElementById('ikPresetName').value = '';
-  tag('ikCalibTip', hit >= 0 ? '✓ 已更新预设「' + name + '」' : '✓ 已保存预设「' + name + '」');
-  ikPresetRender();
-}
-
-async function ikPresetApply(idx) {
-  var arr = ikPresetLoad();
-  var item = arr[idx];
-  if (!item) return;
-  var body = {};
-  for (var i = 0; i < IK_KEYS.length; i++) {
-    var k = IK_KEYS[i];
-    var v = parseFloat(item.map[k]);
-    if (!isFinite(v)) { tag('ikCalibTip', '✗ 预设「' + item.name + '」数据损坏'); return; }
-    body[k] = v;
-    document.getElementById('ik_' + k).value = v;
-  }
-  var r = await post('/api/ik/calib', body);
-  if (r && r.ok) {
-    tag('ikCalibTip', '✓ 已切换到「' + item.name + '」并生效');
-    log('标定参数已切换为预设「' + item.name + '」：' + JSON.stringify(body));
-  } else {
-    tag('ikCalibTip', '✗ ' + (r ? r.error : '请求失败'));
-  }
-}
-
-function ikPresetDelete(idx) {
-  var arr = ikPresetLoad();
-  var item = arr[idx];
-  if (!item) return;
-  if (!confirm('删除预设「' + item.name + '」？ 只删浏览器里存的这一组，不影响当前已生效的参数。')) return;
-  arr.splice(idx, 1);
-  if (!ikPresetWrite(arr)) return;
-  tag('ikCalibTip', '✓ 已删除预设「' + item.name + '」');
-  ikPresetRender();
-}
-
-// script 位于 body 末尾，DOM 已就绪，这里直接渲染一次预设列表。
-ikPresetRender();
+// 旧版「5 数平面标定」的预设存在浏览器里；UI 删了，键也一并清掉，
+// 否则以后有人打开 DevTools 还能看到 30 / 22.5 / 0 / 18 / 2 这组无据旧值。
+try { localStorage.removeItem('web_control_ik_presets_v1'); } catch (e) { }
 
 // 取点开关：默认关闭，防止看画面时误触发运动
 document.getElementById('ikPickOn').addEventListener('change', function (e) {
@@ -2460,19 +2433,23 @@ document.getElementById('camImg').addEventListener('click', onCamClick);
 // 启动拉 IK 状态（纯读）；未就绪时把原因直接写进面板，不让人瞎点
 fetch('/api/ik/config').then(function (r) { return r.json(); }).then(function (c) {
   ikReady = !!c.ready;
+  const eye = c.eye || {};
   const badge = document.getElementById('ikState');
-  badge.textContent = c.ready ? '逆解已就绪' : '逆解未就绪';
-  badge.className = 'pill' + (c.ready ? '' : ' warn');
   if (!c.ready) {
+    badge.textContent = '逆解未就绪';
+    badge.className = 'pill warn';
     tagIk('逆解未就绪：' + c.error
         + '\n\n需要在板上 ~/kunpeng_vision/ 放 arm_ik.py + arm_params.json，'
         + '再重启 5000 服务（Ctrl+C 后重新 python3 web_control.py ...）。');
+  } else if (!eye.enabled) {
+    // IK 能算不代表能点选：没有活动 X 就明确说「眼在手未启用」，不拿旧矩阵凑。
+    badge.textContent = '眼在手未启用';
+    badge.className = 'pill warn';
+    tagIk('眼在手未启用：' + (eye.error || '') + '\n点选不可用（观察位按钮不受影响）。');
+  } else {
+    badge.textContent = eye.placeholder ? '眼在手 · X 为占位' : ('眼在手就绪 · ' + (eye.flag || ''));
+    badge.className = 'pill' + (eye.placeholder ? ' warn' : '');
   }
-  const m = c.map || {};
-  ['span_x', 'span_y', 'center_x', 'center_y', 'z'].forEach(function (k) {
-    const el = document.getElementById('ik_' + k);
-    if (el && m[k] !== undefined && m[k] !== null) el.value = m[k];
-  });
 }).catch(function () {
   document.getElementById('ikState').textContent = '逆解状态读取失败';
 });
@@ -2480,6 +2457,14 @@ fetch('/api/ik/config').then(function (r) { return r.json(); }).then(function (c
 </body>
 </html>
 """
+
+
+@app.after_request
+def _no_browser_cache(resp):
+    """页面/接口一律不缓存：旧页面的 5 参数 UI、J4=10 下限、旧观察位都曾被浏览器缓存误导。"""
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp
 
 
 @app.route("/")
@@ -2493,6 +2478,7 @@ def index():
         mins=[r[0] for r in POS_RANGES],
         maxs=[r[1] for r in POS_RANGES],
         inits=[r[2] for r in POS_RANGES],
+        observe=list(OBSERVE_POSITIONS),
     )
 
 
@@ -2586,6 +2572,22 @@ def api_cmd():
     payload = str(data.get("payload", "")).strip()
     if not payload:
         return jsonify(ok=False, error="空命令")
+    # J4 结构下限 100（<90 会堵转）：手输命令也必须守住，不能只靠 /api/move。
+    # 固件烧录新 SB_J4_POS_MIN 之前，这条是网页侧的第二道闸。
+    _up = payload.upper()
+    try:
+        if _up.startswith("ARM,POS,"):
+            _parts = payload.split(",")
+            if len(_parts) >= 8 and int(_parts[5]) < POS_RANGES[3][0]:
+                return jsonify(ok=False, error="J4 下限 %d（支架结构 <90 会堵转），已拒绝 %s" %
+                               (POS_RANGES[3][0], payload))
+        elif _up.startswith("ARM,J,") or _up.startswith("ARM,JD,"):
+            _parts = payload.split(",")
+            if len(_parts) >= 4 and _parts[2].strip() == "4" and int(_parts[3]) < POS_RANGES[3][0]:
+                return jsonify(ok=False, error="J4 下限 %d（支架结构 <90 会堵转），已拒绝 %s" %
+                               (POS_RANGES[3][0], payload))
+    except ValueError:
+        pass
     if _HOST is None:
         auto_reconnect()                  # 没连就先自动连一次（端口自动探测，无需端口名）
     if _HOST is None:
@@ -2605,7 +2607,7 @@ def api_cmd():
             "收到后 ~20ms 内下发六轴停帧；要确认真的停了，看 1s 轮询的位置是否不再变化，"
             "或再发一次 $ARM,STOP（这一条会等回帧，回 OK,ARM,STOP）"))
 
-    # 只有「拖动滑杆」这种 60ms 一发的高频场景才走 fire（前端显式传 drag:true）。
+    # 只有「拖动滑杆」这种 45ms 一发的高频场景才走 fire（前端显式传 drag:true）。
     # 其余 $ARM,J（按钮/单轴输入/回零位）一律等回帧 —— 固件现在会回 OK / ERR,6 / ERR,7，
     # 不等就看不到真实结果，等于把「没动」当成「点了但没反应」。
     is_drag = payload.upper().startswith("ARM,J") and bool(data.get("drag"))
@@ -2616,12 +2618,13 @@ def api_cmd():
 
     # 🔴 拖动帧永不跳过（2026-11-28 修正）：
     #    以前这里 `if is_drag and _HOST.cmd_busy(): 跳过`，看似「不发无效帧」，实际代价是
-    #    **拖动彻底不跟手**：1s 一次的 ARM,READ 轮询加运动命令经常占着锁，60ms 一帧的拖动
-    #    十有八九被 skip 掉，只有松手补的那条实名 $ARM,J 真正执行 —— 表现为「拖的时候纹丝不动，
+    #    **拖动彻底不跟手**：1s 一次的 ARM,READ 轮询加运动命令经常占着锁，45ms 一帧的拖动
+    #    十有八九被 skip 掉，只有松手补的那一条真正执行 —— 表现为「拖的时候纹丝不动，
     #    一松手臂猛然窜到终点」。
     #    而拖动走的是 fire（只写字节、不拿 cmd_lock、不等回帧），本来就不会抢任何人的回帧，
     #    skip 省下的只是一次串口写。所以改成一律发出去：跟手优先。
-    #    固件在臂忙时对 JD 回 $ERR,4，那条回帧按回显归属认不上，会被正在等结果的命令丢弃，无害。
+    #    固件在实名作业在跑时对 JD 回 $ERR,4（不登记目标，避免作业结束后追一个陈旧目标），
+    #    那条回帧按回显归属认不上，会被正在等结果的命令丢弃，无害。
 
     def _send_once():
         if is_drag:
@@ -2825,17 +2828,19 @@ def api_config():
 
 
 # ---------------------------------------------------------------------------
-# A 方案：点选抓取的三个接口（逆解实现见文件顶部 _IK / pixel_to_table / solve_to_positions）
+# 点选抓取接口（逆解实现见文件顶部的 _IK / _pick_by_eye）
 #
 # ① 用了什么语法：Flask 路由 + request.get_json + 字典组装 jsonify + 分层 try/except。
-# ② 为什么这么设计：拆成「看状态 / 改标定 / 解算」三个独立接口，且解算默认
+# ② 为什么这么设计：拆成「看状态 / 解算」两个独立接口，且解算默认
 #    apply=False 只试算 —— 六路舵机会同时运动，必须让人先看到位置再确认下发。
+#    「改标定」的接口已于 2026-12-03 删除：手工 5 常量映射整体作废，标定只认
+#    handeye_X.json + camera_intrinsics.json 两个文件（改了文件就重启）。
 # ③ 不这么写会怎样：点一下画面就让臂猛甩；逆解抛 ValueError（目标超出可达范围）
 #    还会变成 500 错误页，页面拿不到任何有用提示。
 # ---------------------------------------------------------------------------
 @app.route("/api/ik/config")
 def api_ik_config():
-    """给页面看：逆解是否就绪、失败原因、当前「画面→桌面」映射参数。纯读，不碰串口。"""
+    """给页面看：逆解是否就绪、失败原因、工具姿态常量。纯读，不碰串口。"""
     return jsonify(
         ok=True,
         ready=_IK is not None,
@@ -2854,8 +2859,21 @@ def api_ik_eye():
     页面可以只关心它、也可以在它异常时给出单独的提示，不互相牵连。
     """
     return jsonify(ok=True, eye=dict(_EYE_INFO, error=_EYE_ERROR),
-                   plane_z=(_EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"]),
+                   plane_z=(_EYE_PLANE_Z if _EYE_PLANE_Z is not None else TABLE_Z_CM),
                    depth_ready=bool(getattr(_CAM, "latest", None) is not None))
+
+
+@app.route("/api/observe")
+def api_observe():
+    """观察位：J2 后仰 + J3 前伸 + J4 前倾的固定六路位置（只读，不碰串口）。
+
+    页面「回到观察位」按钮拿这组数，再走 /api/move 的关节空间闭环下发。
+    数值来自 2026-12-03 实机 sweep/verify，不是手填；推导见顶部 OBSERVE_POSITIONS 注释。
+    """
+    return jsonify(ok=True, positions=list(OBSERVE_POSITIONS),
+                   tilt_deg=OBSERVE_TILT_DEG,
+                   note="J2=620/J3=430/J4=104：实测 tilt 34.08°，J4 力臂上界 9.59cm；"
+                        "1920 画面 40/40 角点、板底余量 221px（质量门通过）")
 
 
 @app.route("/api/ik/eye/solve", methods=["POST"])
@@ -2871,40 +2889,14 @@ def api_ik_eye_solve():
     return api_ik_solve()
 
 
-@app.route("/api/ik/calib", methods=["POST"])
-def api_ik_calib():
-    """现场标定「画面→桌面」线性映射。
-
-    大白话：镜头装歪了、画面里桌子看起来更大更小时，改这几个数就能对齐，不用重烧代码。
-    规范定义：只更新白名单里的标量键并做数值类型校验，避免把 _IK_MAP 写成字符串，
-    导致后面 pixel_to_table 里 float() 抛 TypeError（配置污染比逻辑 bug 更难查）。
-    """
-    data = request.get_json(force=True, silent=True) or {}
-    changed = []
-    for key in ("span_x", "span_y", "center_x", "center_y", "z", "tilt", "claw", "wrist"):
-        if key not in data:
-            continue
-        value = data[key]
-        # bool 是 int 的子类，必须单独挡掉，否则 True 会被悄悄写成 1.0
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return jsonify(ok=False, error="%s 必须是数字" % key)
-        if key in ("span_x", "span_y") and float(value) <= 0:
-            return jsonify(ok=False, error="%s 必须大于 0" % key)
-        _IK_MAP[key] = float(value)
-        changed.append(key)
-    return jsonify(ok=True, changed=changed, map=dict(_IK_MAP))
-
-
 def _pick_by_eye(u, v, img_w, data):
     """眼在手链路的统一入口：像素 -> 3D -> 逆解。返回 dict，失败时带 _err。
 
-    这一层是「页面点选」和「/api/ik/eye/solve」共用的算路，存在的理由是：
-      · 页面历史上调的是 /api/ik/solve（老线性映射），手眼标定的 X 从来没被用上；
-      · 与其改前端、不如在后端让同一个接口自动升级，页面零改动就吃到标定成果。
-
-    深度取法：若当前取流是 OrbbecStream，就用 **同一帧对齐深度** 在 (u,v) 处
-    局部拟合平面取值；深度缺失/不可信时才退回「与 z=plane_z 求交」。
-    树莓派级别的深度噪声下，前者直接给出真实距离，后者只能靠手工平面高度猜。
+    这一层是「页面点选」和「/api/ik/eye/solve」共用的唯一算路：
+      · 深度取法：当前取流必须是 OrbbecStream，用**同一帧对齐深度**在 (u,v)
+        处局部拟合平面取值；没有深度就返回 _err，不退回平面假设。
+      · 3D 点由 handeye_geometry.localize_with_depth 用「内参 + X + 当前关节角 +
+        实测距离」算出，然后交给 IK。
     """
     if _EYE is None:
         return {"_err": _EYE_ERROR or "眼在手链路未启用"}
@@ -2926,11 +2918,7 @@ def _pick_by_eye(u, v, img_w, data):
     else:
         positions = [int(p) for p in positions]
 
-    plane_z = data.get("plane_z")
-    plane_z = float(plane_z) if plane_z is not None else (
-        _EYE_PLANE_Z if _EYE_PLANE_Z is not None else _IK_MAP["z"])
-
-    mode, extra = "plane", {}
+    extra = {}
     est = None
     getter = getattr(_CAM, "latest", None)
     if getter is not None:
@@ -2944,21 +2932,29 @@ def _pick_by_eye(u, v, img_w, data):
                 if q["ok"]:
                     est = _hg.localize_with_depth(_EYE.calib, _EYE.kin, positions,
                                                   u * ks, v * ks, d_mm, img_w=dw)
-                    est["z"] = est["z"]          # 已由深度定死
-                    mode = "depth"
                     extra = {"depth_mm": round(d_mm, 1), "depth_n": q["n"],
                              "depth_rms_mm": round(q["rms_mm"], 2),
                              "depth_age_s": round(max(0.0, time.time() - ts), 2)}
             except Exception as e:
                 extra = {"depth_error": str(e)}
     if est is None:
-        try:
-            est = _EYE.localize(u, v, positions, plane_z=plane_z, img_w=img_w)
-        except ValueError as e:
-            return {"_err": str(e), "positions": positions}
+        # 🔴 2026-12-03：不再回落到 _EYE.localize(plane_z=...)。
+        # 理由：平面假设只对「桌面上的薄纸」成立，抓 19mm 方块时它会把顶面当成桌面、
+        # 整整低 19mm；而旧默认 plane_z=2.0 又比现测桌面 −0.67 高 2.67cm（当时按 −0.50 记为 2.5cm，历史）。
+        # 给不出深度就明说给不出 —— 宁可拒绝，也不返回一个看似精确的错坐标。
+        why = extra.get("depth_error") or (
+            "当前取流没有深度帧" if getter is not None else "当前相机对象不支持深度")
+        return {"_err": "无可用深度（%s）：拒绝用平面假设定位" % why,
+                "positions": positions}
 
-    x, y = _radial_fix_xy(est["x"], est["y"],
-                          float(data.get("radial_fix", _EYE_RADIAL_K) or _EYE_RADIAL_K))
+    # 径向修正：k 是比例项、bias 是常数项（两者物理起因不同，见 _radial_fix_xy 注释）。
+    # 🔴 bias 显式传 null 时要回落到默认值：float(None) 会抛 TypeError，
+    #    而这条路径在 /api/ik/eye/solve 里没有外层 try，异常会变成 500 而不是可读错误。
+    _bias_req = data.get("radial_bias")
+    _bias = _EYE_RADIAL_BIAS_CM if _bias_req is None else float(_bias_req)
+    _radial_k = data.get("radial_fix")
+    _radial_k = _EYE_RADIAL_K if _radial_k is None else float(_radial_k)
+    x, y = _radial_fix_xy(est["x"], est["y"], _radial_k, _bias)
     # 抓取下探量：深度模式算出的 z 是"你点的那个面的高度"，爪尖默认就停在这个面，
     # 不自动往下扎（扎多深取决于爪型和你点的是顶面还是侧面）。要下探多少由调用方给，
     # 负值=往桌面方向扎，例如点 25mm 方块顶面再给 -1.2 就是爪子落到方块腰部。
@@ -3021,7 +3017,7 @@ def _pick_by_eye(u, v, img_w, data):
 
     return {"x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
             "positions": out_positions, "clamped": clamped, "tilt": round(tilt, 2),
-            "mode": mode, "img_w": img_w, "source_positions": positions,
+            "mode": "depth", "img_w": img_w, "source_positions": positions,
             "mech_warn": mech, "hard_warn": hard, **extra}
 
 
@@ -3039,7 +3035,7 @@ def _read_state_positions(retries=4, gap=1.2):
     return None
 
 
-def _move_verified(positions, tol=3, tries=3, settle=3.2):
+def _move_verified(positions, tol=3, tries=3, settle=3.2, duration_ms=2000):
     """下发目标位，并用 ARM,READ 闭环把爪尖真正送到位。
 
     为什么必须闭环：总线舵机的"实际落位"和"指令"之间有一个**随姿态变化**的偏置
@@ -3053,14 +3049,18 @@ def _move_verified(positions, tol=3, tries=3, settle=3.2):
 
     ⚠️ 只对 J1~J5 做修正：J6 是夹爪，夹住物体时本来就到不了指令值，
     强行修正会一直往物体里顶。
+
+    duration_ms 只影响 $ARM,POS 的五次多项式轨迹时长，默认 2000ms；
+    /api/move 的 ms 字段按 600~2500ms 传入，让网页按键和滑杆同走一条平滑轨迹。
     """
-    target = [int(round(p)) for p in positions]
+    target = [max(POS_RANGES[k][0], min(POS_RANGES[k][1], int(round(p))))
+              for k, p in enumerate(positions)]
     cmd = list(target)
     hist = []
     ok_resp = ""
     for i in range(tries):
-        # 带 ms 参数：默认 800ms 对 90° 级别的摆动太急，容易冲过头。
-        payload = "ARM,POS,%s,2000" % ",".join(str(v) for v in cmd)
+        # 带 ms 参数：默认 2000ms；600ms 只给网页按键的 20 单位级小步。
+        payload = "ARM,POS,%s,%d" % (",".join(str(v) for v in cmd), int(duration_ms))
         try:
             resp = _HOST.cmd(payload)
         except Exception as e:
@@ -3080,7 +3080,7 @@ def _move_verified(positions, tol=3, tries=3, settle=3.2):
             return dict(ok=True, cmd=cmd, got=got, err=err, tries=i + 1,
                         resp=ok_resp or resp, history=hist)
         # 纠偏量会一路累加到 cmd 上，必须裁回软限位内，否则可能把指令推出
-        # J1~J5 的合法区间（10~990），固件那边只会夹回来、白跑一轮。
+        # J1~J5 各自的合法区间，固件那边只会夹回来、白跑一轮。
         cmd = [max(POS_RANGES[k][0], min(POS_RANGES[k][1], cmd[k] - err[k]))
                if k < 5 else cmd[k] for k in range(6)]
     last = hist[-1] if hist else {}
@@ -3104,7 +3104,25 @@ def api_move():
     pos = data.get("positions")
     if not (isinstance(pos, list) and len(pos) == 6):
         return jsonify(ok=False, error="positions 必须是 6 个元素的数组")
-    mv = _move_verified(pos)
+    # HTTP 入口先按 POS_RANGES 钳一次：J4 下限 100、J6 300~681。
+    # 不能只等 _move_verified 的纠偏循环去夹——首帧仍会把越界目标发给固件，
+    # 读回后再纠偏，既多跑一轮又会把「请求 90」显示成成功。
+    pos = [max(POS_RANGES[i][0], min(POS_RANGES[i][1], int(round(p))))
+           for i, p in enumerate(pos)]
+    # 按键平滑轨迹：前端给 ms；旧调用方不传就仍用 2000ms 定速。
+    # 下限 600ms 防止 +20 单位被发成 50ms 级阶跃（那正是旧按键“全速冲”的观感），
+    # 上限 2500ms 与 goInit 的公式一致，避免滑杆一次拖太远时等太久。
+    try:
+        duration_ms = int(data.get("ms", 2000))
+    except (TypeError, ValueError):
+        duration_ms = 2000
+    duration_ms = max(600, min(2500, duration_ms))
+    # 有 ms 的是网页按键：$ARM,POS 的 OK 帧本身在轨迹走完后才回，
+    # 再等 3.2s 会把一次 +20 拖成两轮 8s；按键路径把机械静置缩到 0.6s。
+    # 不带 ms 的旧调用方保持 3.2s，不动它们的到位节奏。
+    settle = 0.6 if "ms" in data else 3.2
+    mv = _move_verified(pos, settle=settle, duration_ms=duration_ms)
+    mv["duration_ms"] = duration_ms
     mv["target"] = [int(round(p)) for p in pos]
     mv.pop("history", None)      # 过程明细不进 HTTP 响应，避免包太大
     return jsonify(mv)
@@ -3125,45 +3143,29 @@ def api_ik_solve():
     v = float(data.get("v", 0))
     img_w = float(data.get("w", 0) or 0) or None
 
-    # 优先级：手眼链路（含真实深度）> 老线性映射。
-    # 老映射只是「没开 --eye-in-hand 时别让页面整块瘫掉」的兜底，
-    # 一旦手眼就绪就必须用它 —— 否则标定白做，点选精度仍停在「手工常量」水平。
-    eye = _pick_by_eye(u, v, img_w, data) if _EYE is not None else {"_err": "未启用"}
-    if not eye.get("_err"):
-        out = dict(ok=True, x=eye["x"], y=eye["y"], z=eye["z"],
-                   positions=eye["positions"], clamped=eye["clamped"],
-                   applied=False, resp="", mode=eye["mode"], tilt=eye["tilt"],
-                   solve_path="eye_in_hand", mech_warn=eye.get("mech_warn", ""),
-                   hard_warn=eye.get("hard_warn", ""))
-        for k in ("depth_mm", "depth_n", "depth_rms_mm", "depth_age_s", "depth_error",
-                  "alt_tilt_positions", "alt_tilt_deg"):
-            if k in eye:
-                out[k] = eye[k]
-        if eye["mode"] == "plane":
-            out["note"] = ("手眼链路（平面模式）：当前取流没有可用深度，"
-                           "按 z=%.2f cm 求交" % eye["z"])
-        else:
-            out["note"] = ("手眼链路（深度模式）：用该像素实测距离 %.1f mm 定 3D 点，"
-                           "不依赖抓取平面假设" % eye["depth_mm"])
-    else:
-        # 兜底：老线性映射。只有手眼链路明确报错（没开 / 没串口 / 目标越界）才走到这里，
-        # 且必须在返回里写清 solve_path=linear，避免把「退化算法」当成「标定成果」。
-        try:
-            x, y = pixel_to_table(u, v,
-                                  float(data.get("w", 0) or 0), float(data.get("h", 0) or 0))
-            positions, clamped = solve_to_positions(x, y)
-        except (ValueError, RuntimeError) as e:
-            # 目标过近 / 超出可达范围 / 逆解模块没就绪，都归成「能看懂的一句话」
-            return jsonify(ok=False, error=str(e), eye_error=eye.get("_err", ""))
-        except Exception as e:
-            return jsonify(ok=False, error="逆解异常：%s" % e,
-                           eye_error=eye.get("_err", ""))
-        out = dict(ok=True, x=round(x, 2), y=round(y, 2), z=_IK_MAP["z"],
-                   positions=positions, clamped=clamped, applied=False, resp="",
-                   mode="linear", solve_path="linear", eye_error=eye.get("_err", ""))
-        if not data.get("apply"):
-            out["note"] = "仅试算（老线性映射）：%s" % eye.get("_err", "")
-            return jsonify(out)
+    # 点选只有一条算路：眼在手（深度 + X）。手眼没启用就明确报错，
+    # 不再回落到老的平面映射（2026-12-03 删除，理由见 _pick_by_eye 里的注释）。
+    if _EYE is None:
+        return jsonify(ok=False,
+                       error="眼在手链路未启用：%s" % (_EYE_ERROR or
+                              "启动时没有加载 handeye_X.json / camera_intrinsics.json"),
+                       eye_error=_EYE_ERROR)
+    eye = _pick_by_eye(u, v, img_w, data)
+    if eye.get("_err"):
+        return jsonify(ok=False, error=eye["_err"],
+                       positions=eye.get("positions", []),
+                       eye_error=eye["_err"])
+    out = dict(ok=True, x=eye["x"], y=eye["y"], z=eye["z"],
+               positions=eye["positions"], clamped=eye["clamped"],
+               applied=False, resp="", mode=eye["mode"], tilt=eye["tilt"],
+               solve_path="eye_in_hand", mech_warn=eye.get("mech_warn", ""),
+               hard_warn=eye.get("hard_warn", ""))
+    for k in ("depth_mm", "depth_n", "depth_rms_mm", "depth_age_s", "depth_error",
+              "alt_tilt_positions", "alt_tilt_deg"):
+        if k in eye:
+            out[k] = eye[k]
+    out["note"] = ("眼在手（深度）：用该像素实测距离 %.1f mm 定 3D 点，"
+                   "不依赖抓取平面假设" % eye["depth_mm"])
 
     if not data.get("apply"):
         out["note"] = ((out.get("note", "") + "；仅试算，未下发任何串口命令")
@@ -3183,9 +3185,14 @@ def api_ik_solve():
         return jsonify(out)
 
     # 闭环下发：不再"发完就当到了"。落位偏置随姿态变，补一刀才算真到位。
+    # 🔴 positions 的唯一来源是 _pick_by_eye() 算出的 eye["positions"]（已存进
+    #    out["positions"]）。这里原来写的是裸名 `positions`，本函数里从没赋值过 ——
+    #    一旦 apply=True 点选下发就 NameError → HTTP 500，臂根本不动（2026-12-06
+    #    静态复查发现）。统一走 out["positions"] 这一份，别再引入第二个变量。
+    positions = [int(round(p)) for p in out["positions"]]
     mv = _move_verified(positions)
     out["applied"] = bool(mv.get("ok"))
-    out["frame"] = "ARM,POS,%s" % ",".join(str(int(p)) for p in positions)
+    out["frame"] = "ARM,POS,%s" % ",".join(str(p) for p in positions)
     out["move_tries"] = mv.get("tries")
     out["state_positions"] = mv.get("got") or []
     if mv.get("ok"):
@@ -3273,9 +3280,9 @@ def video_feed():
 def api_cam():
     """本地摄像头预览开关。
 
-    为什么要开关：UVC 是独占设备，一个进程打开后别人 open 就会失败。
-    手眼标定的 collect 子命令需要自己开 /dev/video*，预览不关它必然报
-    "打不开摄像头"。所以给页面一个显式的让路按钮，而不是让人去 kill 进程。
+    为什么要开关：相机是独占设备，一个进程打开后别人再开会失败。
+    手眼标定的 collect 子命令要自己开这台 Gemini E（走 pyorbbecsdk），预览不关它
+    必然拿到 OB_USB_STATUS_BUSY。所以给页面一个显式的让路按钮，而不是让人去 kill 进程。
     """
     global _CAM
     data = request.get_json(force=True, silent=True) or {}
@@ -3302,6 +3309,7 @@ def main():
     # global 必须放在函数最前面：下面的 --radial-fix help 要读 _EYE_RADIAL_K 的当前值，
     # 而「用到了才声明 global」在 Python 里是 SyntaxError（used prior to global declaration）。
     global _MODE, _WIFI_ADDR, _CAM, _CAM_SRC, _VIDEO_URL, _DETECTIONS_URL, _HOST, _EYE_RADIAL_K
+    global _EYE_RADIAL_BIAS_CM
 
     ap = argparse.ArgumentParser()
     ap.add_argument("serial", nargs="?", default=None,
@@ -3334,15 +3342,23 @@ def main():
     ap.add_argument("--intrinsics", default="", metavar="FILE",
                     help="相机内参文件，默认 <ik-dir>/camera_intrinsics.json")
     ap.add_argument("--plane-z", type=float, default=None, metavar="CM",
-                    help="抓取平面高度 cm（深度相机给；缺省用默认 z=2.0）")
+                    help="离线兜底用的抓取平面高度 cm；缺省 None＝眼在手用实测深度，"
+                         "不做平面假设（旧机位常数 z=2.0 已作废）")
     ap.add_argument("--radial-fix", type=float, default=None, metavar="K",
                     help="眼在手定位的径向修正系数：默认 %.1f（不修正，旧 1.091 已随"
                          "总线舵机/臂长重标作废）；实测有残余径向偏差时才给值，"
                          "换相机安装/重标手眼 X 后必须重测" % _EYE_RADIAL_K)
+    ap.add_argument("--radial-bias", type=float, default=None, metavar="CM",
+                    help="径向常数偏置 cm（沿方位角向外为正）：默认 %.2f，"
+                         "12-02 抓 19mm 方块实测偏前 0.5cm 定的；"
+                         "换相机安装/重标手眼 X/换抓取平面高度后必须重测"
+                         % _EYE_RADIAL_BIAS_CM)
     args = ap.parse_args()
 
     if args.radial_fix is not None:
         _EYE_RADIAL_K = float(args.radial_fix)
+    if args.radial_bias is not None:
+        _EYE_RADIAL_BIAS_CM = float(args.radial_bias)
 
     if args.tcp_server is not None:
         _MODE = "wifi_server"

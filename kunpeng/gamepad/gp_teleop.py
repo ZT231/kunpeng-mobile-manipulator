@@ -90,7 +90,7 @@ RESERVED_BTNS = ("A", "B", "START")
 # 若某轴实机方向与下表相反，改 ARM_MAP 里那一行的 gain 符号（+1 ↔ −1），不要改 dir。
 # 2026-12-01 第二次换齿位后重标零位（来源 $ARM,READ：475,514,289,677,465,681），
 # home 全部取新零位，lo/hi 按「物理不撞 + 该方向行程用得上」重给：
-#   J3 零位 289，前伸是位置增大方向 → hi 给满 990（前伸 701 单位≈168°，这正是本次换齿位的目的）
+#   J3 零位 289，前伸是位置增大方向 → hi 收到 940（2026-12-04 前伸堵转实测；零位起剩 651 单位≈156.2°）
 #   J4 零位 677，前倾是位置减小方向 → lo 只给 425（前倾 252 单位≈60°，再往下夹爪折回会撞小臂）
 #   J5 零位 465，腕滚转无撞机风险 → 给满 10~990
 #   J6 实测 300~681（全闭 681）
@@ -98,7 +98,7 @@ RESERVED_BTNS = ("A", "B", "START")
 JOINTS = [
     {"name": "J1", "id": 1, "lo": 100, "hi": 900, "spd": 140, "home": 475, "dir": +1},  # 底座回转（零位 475 = 正前方，2026-11-30 二次修正）
     {"name": "J2", "id": 2, "lo": 200, "hi": 820, "spd": 100, "home": 514, "dir": +1},  # 大臂抬降（零位 514；dir 实机反向修正）
-    {"name": "J3", "id": 3, "lo": 10, "hi": 990, "spd": 110, "home": 289, "dir": -1},  # 肘伸缩（零位 289 = 小臂与大臂成直线；前伸给满量程）
+    {"name": "J3", "id": 3, "lo": 10, "hi": 940, "spd": 110, "home": 289, "dir": -1},  # 肘伸缩（零位 289 = 小臂与大臂成直线；上限 940 见 2026-12-04 实测）
     {"name": "J4", "id": 4, "lo": 425, "hi": 975, "spd": 110, "home": 677, "dir": -1},  # 腕俯仰（零位 677 = 夹爪与小臂成直线；lo 保守防折回撞臂）
     {"name": "J5", "id": 5, "lo": 10, "hi": 990, "spd": 140, "home": 465, "dir": +1},  # 腕滚转（HTS-20H 替换件，ID=5；零位 465 = 夹爪朝前；背隙 15 单位）
     {"name": "J6", "id": 6, "lo": 300, "hi": 681, "spd": 140, "home": 681, "dir": -1},  # 夹爪（300=开、681=合；零位=闭合）
@@ -301,13 +301,14 @@ class ServoArm:
         self._dirty.clear()
 
     def hold_all(self):
-        '''急停/退出：位置保持。注意 CMD12 之后必须 CMD11 才恢复接受 MOVE'''
+        '''急停/退出：位置保持（CMD 12 = 停在当前角度；按官方协议它不会「锁死」后续 MOVE）'''
         for name, j in self.j.items():
             if self.live.get(name, False):
                 self._tx(j["id"], SB_CMD_MOVE_STOP)
 
     def resume_all(self):
-        '''解除 CMD12 的暂停（不清目标、不重发，重发交给 force_all）'''
+        '''发 CMD 11。官方协议里它只「启动 CMD 7 预置的动作」，本工具从不发 CMD 7，
+           所以这一句是**无副作用的旧写法**；真正让臂再动的是紧随其后的 force_all()（重发 CMD 1）。'''
         for name, j in self.j.items():
             if self.live.get(name, False):
                 self._tx(j["id"], SB_CMD_MOVE_START)
@@ -763,7 +764,7 @@ def run(args):
     if args.arm_port:
         try:
             arm = ServoArm(args.arm_port, JOINTS, dry=args.dry_run)
-            arm.resume_all()                 # 上一次可能以 CMD12 收尾，先解除暂停（此时还不能发 MOVE）
+            arm.resume_all()                 # 沿用旧写法（CMD 11，无副作用）；随后读位置并 force_all() 重发目标
         except Exception as e:
             print("[!] 打不开舵机转接板 %s：%s → 本次只控底盘" % (args.arm_port, e))
             arm = None

@@ -20,10 +20,11 @@ esp32_telemetry.py —— 📋 提前草案：ESP32 节点遥测「字段契约 
     所以本模块只覆盖「契约层 + 板侧适配层」，不是端到端已接入。
   - 默认 dry-run；只有显式 `--publish` 才连 MQTT。`--self-test` 零依赖、零联网。
 
-字段与阈值全部来自 `docs/核心化路线图-ESP32与IoT.md`，不自己发明：
-  第 71 行：主题 `device/esp32_01/telemetry`，字段 `rssi / heap_free / wake_cnt / cmd_ok`
-  第 59 行：告警 `rssi < -70 dBm`、`心跳超时 > 10s`
-  第 72 行：告警写 `alerts` measurement
+字段与阈值口径来自 `docs/固件与ESP32开发.md`「三、ESP32 与 IoT 核心化路线」
+（原 `docs/核心化路线图-ESP32与IoT.md` 已不存在）；本模块固化如下，不自己发明：
+  主题 `device/esp32_01/telemetry`，字段 `rssi / heap_free / wake_cnt / cmd_ok`
+  告警 `rssi < -70 dBm`、`心跳超时 > 10s`
+  告警写 `alerts` measurement
 
 用法：
   python3 esp32_telemetry.py --self-test                 # 纯逻辑自测，零依赖

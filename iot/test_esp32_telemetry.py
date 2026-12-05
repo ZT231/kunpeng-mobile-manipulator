@@ -54,7 +54,7 @@ class TestPayload(unittest.TestCase):
         self.assertEqual(m.ALERT_MEASUREMENT, "alerts")
 
     def test_thresholds_from_roadmap(self):
-        # 阈值来自 docs/核心化路线图-ESP32与IoT.md 第 59/72 行，别悄悄改
+        # 阈值口径来自 docs/固件与ESP32开发.md「三、核心化路线」（原路线图已不存在），别悄悄改
         self.assertEqual(m.RSSI_LOW_DBM, -70)
         self.assertEqual(m.HEARTBEAT_TIMEOUT_SEC, 10.0)
 

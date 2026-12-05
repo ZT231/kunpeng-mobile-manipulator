@@ -8,7 +8,7 @@
 
 规范定义：这是 **ReAct（Reasoning + Acting）+ Function Calling（工具调用）** 范式，
 外加一层**本地仲裁器（local arbiter）**——LLM 只"提议"工具调用，仲裁器才有"授权"
-的权力（沿用 docs/可行性与落地路线.md 第六节红线：LLM 不得直连执行器）。
+的权力（沿用原 `docs/可行性与落地路线.md` 第六节红线——该文件已删除，红线保留：LLM 不得直连执行器）。
 
 🔴 与上一版单步 VLM 的关系：
    - 旧 `speech_agent.py` 的慢通道是「一句指令 → pick_pipeline 一次抓/放」，单步；
@@ -388,8 +388,15 @@ class Planner:
                 else:
                     result, ask = execute(tc.name, tc.arguments, self.real_executors,
                                           self.mock_state)
-                    if tc.name in ("home", "estop", "resume") and self.apply:
-                        result = result.replace("（dry-run）", "（已真下发）")
+                    # 🔴 原来这里把 dry-run 文案 replace 成「已真下发」，但 execute() 在
+                    #    没注入 real_executors 时走的是模拟分支，根本没下发任何命令 ——
+                    #    等于把没做的说成做了（违反「讲边界、不把演示抬成已完成」）。
+                    #    真接了执行器时 execute() 走 real 分支，返回的本来就是真实结果，
+                    #    不需要也不应该替换。现在只在「请求了 apply 但没执行器」时
+                    #    如实说明，既不伪装，也不擅自新增下发能力。
+                    if (self.apply and tc.name in ("home", "estop", "resume")
+                            and tc.name not in self.real_executors):
+                        result += "（--apply 未生效：未注入真实执行器，仍为 dry-run）"
                 steps.append({"tool": tc.name, "args": tc.arguments,
                               "ok": v.ok, "result": result})
                 self.messages.append({"role": "tool",

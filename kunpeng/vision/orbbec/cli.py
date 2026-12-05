@@ -309,7 +309,7 @@ def main():
     p = sub.add_parser("calib", help="棋盘标定彩色内参")
     p.add_argument("--cols", type=int, default=9)
     p.add_argument("--rows", type=int, default=6)
-    p.add_argument("--square", type=float, default=0.02)
+    p.add_argument("--square", type=float, default=0.0082)   # =8.2mm，见文件头；0.02 尺度错 2.4 倍
     p.add_argument("--count", type=int, default=15)
     p.add_argument("--out", default="camera_intrinsics.json")
     p.set_defaults(func=cmd_calib)
