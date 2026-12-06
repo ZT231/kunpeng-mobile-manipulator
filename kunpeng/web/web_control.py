@@ -221,7 +221,7 @@ _EYE_INFO = {              # 给页面显示的元数据（是否占位、文件
     "x_path": "",
     "k_path": "",
 }
-_EYE_PLANE_Z = None        # 平面高度 cm；None = TABLE_Z_CM（装车后 −11.95，仅离线/兜底用）
+_EYE_PLANE_Z_CM = None      # 抓取平面高度 cm；None = TABLE_Z_CM（装车后 −11.95，仅离线/兜底用）
 
 # 定位径向系统偏差修正系数。**默认 1.0 = 不修正**，只留作「实测有残余偏差时」的临时旋钮。
 #
@@ -274,14 +274,15 @@ def _radial_fix_xy(x, y, k, bias_cm=0.0):
 
 
 
-def init_eye_in_hand(robot_dir, x_path, k_path, plane_z=None):
+def init_eye_in_hand(robot_dir, x_path, k_path, plane_z_cm=None):
     """尝试加载眼在手链路；失败只记原因、绝不抛异常拖垮网页服务。
 
     大白话：给程序装上"会算 3D 的两只眼睛"，装不上就明确说装不上，别硬撑。
     规范定义：惰性构造 EyeInHandLocalizer（含 CalibData + Kinematics），
              失败只让「点选」不可用，不影响已跑通的 PING/$ARM/视频/检测框链路。
+    🔴 单位：plane_z_cm 是 cm（CLI --plane-z 传进来的也是 cm，字段名属外部契约不改）。
     """
-    global _EYE, _EYE_ERROR, _EYE_PLANE_Z
+    global _EYE, _EYE_ERROR, _EYE_PLANE_Z_CM
     d = os.path.expanduser(robot_dir or "~/kunpeng_vision")
     xp = os.path.expanduser(x_path or os.path.join(d, "handeye_X.json"))
     kp = os.path.expanduser(k_path or os.path.join(d, "camera_intrinsics.json"))
@@ -337,7 +338,7 @@ def init_eye_in_hand(robot_dir, x_path, k_path, plane_z=None):
         kin = Kinematics(os.path.join(d, "arm_params.json"), ik=_IK)
         _EYE = EyeInHandLocalizer(cal, kin)
         _EYE_ERROR = ""
-        _EYE_PLANE_Z = float(plane_z) if plane_z is not None else None
+        _EYE_PLANE_Z_CM = float(plane_z_cm) if plane_z_cm is not None else None
         _EYE_INFO.update(enabled=True, placeholder=cal.placeholder,
                          flag=cal.flag_text(), x11_dz_cm=_x11_dz)
         return True
@@ -2859,7 +2860,7 @@ def api_ik_eye():
     页面可以只关心它、也可以在它异常时给出单独的提示，不互相牵连。
     """
     return jsonify(ok=True, eye=dict(_EYE_INFO, error=_EYE_ERROR),
-                   plane_z=(_EYE_PLANE_Z if _EYE_PLANE_Z is not None else TABLE_Z_CM),
+                   plane_z=(_EYE_PLANE_Z_CM if _EYE_PLANE_Z_CM is not None else TABLE_Z_CM),
                    depth_ready=bool(getattr(_CAM, "latest", None) is not None))
 
 
@@ -3454,7 +3455,7 @@ def main():
     # 依赖 _IK 先加载好：Kinematics 复用它做「位置->角度」，保证标定表只有一份。
     if args.eye_in_hand:
         eye_ok = init_eye_in_hand(args.ik_dir, args.handeye_X, args.intrinsics,
-                                  plane_z=args.plane_z)
+                                  plane_z_cm=args.plane_z)
         if eye_ok:
             eye_desc = "已启用%s" % ("（⚠ 占位数据）" if _EYE_INFO["placeholder"] else "（实测数据）")
         else:

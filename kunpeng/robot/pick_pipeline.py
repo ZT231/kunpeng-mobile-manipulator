@@ -208,7 +208,7 @@ def bottom_corners(bbox, inset_px=1.0):
             约束是「物体放在桌面上」—— 那么物体与桌面的接触点在桌面平面上。
             bbox 的**底边**差不多就是这条接触线，框中心却在物体半腰的空中。
     规范定义：单目成像 P = K·[R|t]·X 丢掉深度，是一条射线；给它补一个平面约束
-             （z = plane_z）才有唯一交点。用框中心去和桌面求交，等于把"物体半腰"
+             （z = plane_z_cm）才有唯一交点。用框中心去和桌面求交，等于把"物体半腰"
              硬按到桌面上，会产生 tan(俯角)×高度 的系统偏差。
     🔴 桌面不是 z=0：装车后 z = TABLE_PLANE_Z = −11.95cm（见文件头常量）。
        旧注释把平面写死 z=0 是装车前口径，已作废；这里一律说「桌面平面」。
@@ -234,7 +234,7 @@ def clamp01(v):
 # 五、环境体检：三道闸，任一不过就一条命令都不发
 # ---------------------------------------------------------------------------
 def check_eye_ready(api_base):
-    """确认眼在手链路启用、且标定不是占位数据。返回 (info, plane_z_default)。
+    """确认眼在手链路启用、且标定不是占位数据。返回 (info, plane_z_cm_default)。
 
     🔴 占位数据必须拒绝：`camera_intrinsics.json` / `handeye_X.json` 里如果还是
        占位假值（文件里带 `placeholder: true`），算出来的坐标"看起来很正常"，
@@ -292,20 +292,22 @@ def wait_still(api_base, tol=STILL_TOL_US, tries=STILL_TRIES, gap=STILL_GAP_S):
 # ---------------------------------------------------------------------------
 # 六、定位：两个底角反投影 → 桌面坐标
 # ---------------------------------------------------------------------------
-def localize_pixel(api_base, u, v, positions, plane_z=TABLE_PLANE_Z, timeout=8.0):
+def localize_pixel(api_base, u, v, positions, plane_z_cm=TABLE_PLANE_Z, timeout=8.0):
     """一个像素 + 当前位置 → 工作台坐标。走后端 /api/ik/eye/solve。
 
     大白话：把像素当成"从相机的眼睛射出去的一条线"，问它"打到桌面平面上哪一点"。
-            （桌面平面 z = plane_z = TABLE_PLANE_Z = −11.95cm，不是 z=0。）
+            （桌面平面 z = plane_z_cm = TABLE_PLANE_Z = −11.95cm，不是 z=0。）
     规范定义：d_cam = K⁻¹·[u,v,1]ᵀ；转到基座系 d_base = R_bc·d_cam；
-             求 λ 使 (O_base + λ·d_base)_z = plane_z，交点即该像素对应的桌面点。
+             求 λ 使 (O_base + λ·d_base)_z = plane_z_cm，交点即该像素对应的桌面点。
     🔴 为什么不在本文件里自己算：这套几何已经在 handeye_geometry.py 里
        实现并做过自测（7 组），服务端一份、客户端再抄一份必然漂移。
        这里只做「调接口 + 校验返回值」，单一事实来源。
+    🔴 单位：入参 plane_z_cm 是 cm；发到 API 的 payload key 仍叫 "plane_z"
+       （外部契约不改），其数值同样是 cm。
     """
     payload = {"u": float(u), "v": float(v),
                "positions": [int(p) for p in positions],
-               "plane_z": float(plane_z)}
+               "plane_z": float(plane_z_cm)}
     got = http_json(api_base + "/api/ik/eye/solve", payload, timeout=timeout)
     if not got.get("ok"):
         raise Rejected("定位失败（像素 %.1f,%.1f）：%s"
@@ -319,7 +321,7 @@ def localize_pixel(api_base, u, v, positions, plane_z=TABLE_PLANE_Z, timeout=8.0
     return got
 
 
-def locate_object(api_base, bbox, positions, plane_z=TABLE_PLANE_Z):
+def locate_object(api_base, bbox, positions, plane_z_cm=TABLE_PLANE_Z):
     """bbox → 物体底面中心在工作台的 (x, y)，顺带估一个地面宽度。
 
     返回 dict：x, y, z, span_cm, corner_a, corner_b, pixel_v
@@ -329,8 +331,8 @@ def locate_object(api_base, bbox, positions, plane_z=TABLE_PLANE_Z):
     如果 span 算出 20cm，那多半是框歪了或是反光把轮廓拉长了。
     """
     (ua, va), (ub, vb) = bottom_corners(bbox)
-    ra = localize_pixel(api_base, ua, va, positions, plane_z)
-    rb = localize_pixel(api_base, ub, vb, positions, plane_z)
+    ra = localize_pixel(api_base, ua, va, positions, plane_z_cm)
+    rb = localize_pixel(api_base, ub, vb, positions, plane_z_cm)
 
     xa, ya = float(ra["x"]), float(ra["y"])
     xb, yb = float(rb["x"]), float(rb["y"])
@@ -339,7 +341,7 @@ def locate_object(api_base, bbox, positions, plane_z=TABLE_PLANE_Z):
     out = {
         "x": round((xa + xb) / 2.0, 2),
         "y": round((ya + yb) / 2.0, 2),
-        "z": float(plane_z),
+        "z": float(plane_z_cm),
         "span_cm": round(span, 2),
         "corner_a": (round(xa, 2), round(ya, 2)),
         "corner_b": (round(xb, 2), round(yb, 2)),
@@ -524,12 +526,12 @@ def run(args):
     # ===== 阶段 0：环境体检（一条命令都还没发）=====
     print("=" * 66)
     print("阶段 0 · 环境体检")
-    info, plane_z_default = check_eye_ready(api_base)
+    info, plane_z_cm_default = check_eye_ready(api_base)
     print("  眼在手链路：启用（flag=%s）" % (info.get("flag") or "?"))
-    print("  服务端默认平面高度：%s cm" % plane_z_default)
-    if plane_z_default not in (None, TABLE_PLANE_Z):
+    print("  服务端默认平面高度：%s cm" % plane_z_cm_default)
+    if plane_z_cm_default not in (None, TABLE_PLANE_Z):
         print("  ⚠ 服务端默认 plane_z=%s ≠ 0，本工具显式传 %.1f（桌面），不看它的默认值"
-              % (plane_z_default, TABLE_PLANE_Z))
+              % (plane_z_cm_default, TABLE_PLANE_Z))
 
     # ===== 阶段 1：停稳 + 拍帧 + 决策 =====
     print("-" * 66)
@@ -586,7 +588,7 @@ def run(args):
     # ===== 阶段 3：像素 → 桌面坐标 =====
     print("-" * 66)
     print("阶段 3 · 底边两角反投影到桌面（z=%.1f）" % TABLE_PLANE_Z)
-    loc = locate_object(api_base, bbox, positions, plane_z=TABLE_PLANE_Z)
+    loc = locate_object(api_base, bbox, positions, plane_z_cm=TABLE_PLANE_Z)
     print("  左底角 3D：%s" % (loc["corner_a"],))
     print("  右底角 3D：%s" % (loc["corner_b"],))
     print("  ⇒ 底面中心：x=%+.2f  y=%+.2f  z=%+.2f cm（地面宽度约 %.1f cm，前倾 %.2f°）"
@@ -726,7 +728,7 @@ def self_test():
         assert abs(loc["y"] - 20.0) < 1e-9, loc
         assert abs(loc["span_cm"] - 6.0) < 1e-9, loc
         # 🔴 桌面已由 z=0 改为 TABLE_PLANE_Z=-11.95（2026-12-04 装车）。
-        #    locate_object 的 z 直接取 plane_z 入参，默认就是 TABLE_PLANE_Z；
+        #    locate_object 的 z 直接取 plane_z_cm 入参，默认就是 TABLE_PLANE_Z；
         #    原来断言写死 0.0 ⇒ --self-test 恒挂。跟着唯一常量走，别再写死。
         assert abs(loc["z"] - TABLE_PLANE_Z) < 1e-9, loc
         assert len(calls) == 2, calls

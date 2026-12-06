@@ -395,18 +395,21 @@ def pixel_to_ray_cam(u, v, K, dist=None):
     return np.array([xd, yd, 1.0], dtype=float)
 
 
-def ray_plane_intersect(origin, direction, plane_z):
-    """射线 O + λ·D 与平面 z = plane_z 的交点 λ；平行或反向时抛错。
+def ray_plane_intersect(origin, direction, plane_z_m):
+    """射线 O + λ·D 与平面 z = plane_z_m 的交点 λ；平行或反向时抛错。
 
     大白话：从相机的眼睛沿视线看出去，视线打在桌面上的那一点。
-    规范定义：解 O_z + λ·D_z = z_plane，得 λ = (z_plane - O_z) / D_z。
+    规范定义：解 O_z + λ·D_z = z_plane_m，得 λ = (z_plane_m - O_z) / D_z。
              要求 |D_z| 足够大（视线不能与桌面近乎平行，否则误差爆炸）
              且 λ > 0（交点必须在相机前方，不能是"背后"的延长线）。
+    🔴 单位：origin / direction / plane_z_m 都是**米（m）**——与其调用方
+       `localize(plane_z_cm)` 的厘米刻意不同名不同单位：PnP/手眼链用 m、
+       展示用 cm。传错就是 100 倍偏差，故用后缀把这条边界钉死。
     """
     dz = float(direction[2])
     if abs(dz) < 1e-3:
         raise ValueError("视线几乎与抓取平面平行（D_z=%.4f），无法求交；请让相机朝下看" % dz)
-    lam = (float(plane_z) - float(origin[2])) / dz
+    lam = (float(plane_z_m) - float(origin[2])) / dz
     if lam <= 0:
         raise ValueError("交点落在相机背后（λ=%.3f），检查 Z 与手眼矩阵符号" % lam)
     return lam
@@ -540,7 +543,7 @@ def object_above_table(depth_mm, calib, kin, positions, K, table_z_cm=0.0,
 def localize_with_depth(calib, kin, positions, u, v, depth_mm, img_w=640.0):
     """用深度图的实测距离算 3D 点，不需要"抓取平面"这个假设。
 
-    大白话：射线法要知道"打在桌面的哪一层"，所以得给 plane_z；
+    大白话：射线法要知道"打在桌面的哪一层"，所以得给 plane_z_cm（单位 cm）；
            深度相机直接告诉你这一点离相机多远，平面假设就不需要了。
     规范定义：P_base = T_base_end(q) · X · (d·ray(u,v))，ray 由 pixel_to_ray_cam 按
              K_s（按当前图像宽度缩放）反投影，**并按 calib.dist 反解畸变**；d 是该像素的深度（m）。
@@ -596,13 +599,14 @@ class EyeInHandLocalizer:
         self.min_depth = float(min_depth)
         self.max_depth = float(max_depth)
 
-    def localize(self, u, v, positions, plane_z=None, img_w=None):
+    def localize(self, u, v, positions, plane_z_cm=None, img_w=None):
         """像素 -> 工作台 (x, y, z) cm。返回 dict，含可视化需要的中间量。
 
         参数：
             u, v     像素坐标（**img_w 那档分辨率**下的像素）
             positions   6 路位置（来自 /api/state，即当前构型）
-            plane_z  抓取平面高度 cm，必须显式传入（已取消 grab_height 默认值）
+            plane_z_cm  抓取平面高度 cm，必须显式传入（已取消 grab_height 默认值）；
+                        🔴 单位 cm，与 ray_plane_intersect 的 plane_z_m（m）刻意分名
             img_w    该像素所在图像的宽度。K 是按 1920 存的，推流缩到 960 或深度档 640
                      时像素尺度差 2~3 倍，不换算就等于把整幅图当成了中心附近 ——
                      这是「点选能算出一个值、但偏得离谱」的经典原因。默认按 1920 处理。
@@ -614,8 +618,8 @@ class EyeInHandLocalizer:
             T_base_cam    相机位姿（cm）
             placeholder   是否占位数据
         """
-        if plane_z is None:
-            raise ValueError("localize() 需要显式 plane_z（抓取平面高度 cm）；已取消 grab_height 默认值")
+        if plane_z_cm is None:
+            raise ValueError("localize() 需要显式 plane_z_cm（抓取平面高度 cm）；已取消 grab_height 默认值")
         if len(positions) != 6:
             raise ValueError("需要 6 路位置，实际收到 %d 个" % len(positions))
 
@@ -647,9 +651,9 @@ class EyeInHandLocalizer:
         R_cam_to_base = R_be @ self.calib.X[:3, :3]
         d_base = R_cam_to_base @ d_cam
 
-        # ⑤ 与平面 z = plane_z（cm）求交；交点距离换算成 cm 再报，便于判断是否离谱
+        # ⑤ 与平面 z = plane_z_cm（cm）求交；传给 ray_plane_intersect 前换成 m
         origin_cm = T_bc_m[:3, 3] * 100.0
-        lam_m = ray_plane_intersect(origin_cm / 100.0, d_base, plane_z / 100.0)
+        lam_m = ray_plane_intersect(origin_cm / 100.0, d_base, plane_z_cm / 100.0)
         depth_cm = lam_m * 100.0
         if not (self.min_depth <= depth_cm <= self.max_depth):
             raise ValueError("视线长度 %.1f cm 超出合理范围 [%.1f, %.1f]："
@@ -662,7 +666,7 @@ class EyeInHandLocalizer:
         return {
             "x": float(x),
             "y": float(y),
-            "z": float(plane_z),
+            "z": float(plane_z_cm),
             "depth": float(depth_cm),
             "T_base_end": T_base_end.tolist(),
             "T_base_cam": T_base_cam_to_list(T_bc_m),
@@ -679,15 +683,15 @@ def T_base_cam_to_list(T_m):
 # ---------------------------------------------------------------------------
 # 自检：没有硬件也要能验证这条链路算得对
 # ---------------------------------------------------------------------------
-def _probe_visible_pixel(loc, calib, kin, positions, plane_z=None):
+def _probe_visible_pixel(loc, calib, kin, positions, plane_z_cm=None):
     """找一个"真的在相机视野内、且落在抓取平面上"的像素，供自检复用。
 
     大白话：随手戳一个屏幕点不一定是桌子，先算准一个肯定打在桌上的点再测。
     规范定义：沿相机光轴 z_cam 反算与 z=Z 平面的交点，再用 K 正投影得 (u,v)。
-    返回 (True, (u, v, plane_z)) 或 (False, 失败原因字符串)。
+    返回 (True, (u, v, plane_z_cm)) 或 (False, 失败原因字符串)。plane_z_cm 单位 cm。
     """
-    if plane_z is None:
-        raise ValueError("_probe_visible_pixel() 需要显式 plane_z（抓取平面高度 cm）")
+    if plane_z_cm is None:
+        raise ValueError("_probe_visible_pixel() 需要显式 plane_z_cm（抓取平面高度 cm）")
     T_be = kin.fk_positions(positions)
     T_be_m = T_be.copy()
     T_be_m[:3, 3] = T_be_m[:3, 3] / 100.0
@@ -697,12 +701,12 @@ def _probe_visible_pixel(loc, calib, kin, positions, plane_z=None):
     axis_base = R_cb @ np.array([0.0, 0.0, 1.0])
     if abs(axis_base[2]) < 1e-6:
         return False, "光轴与抓取平面平行"
-    lam = (plane_z / 100.0 - origin[2]) / axis_base[2]
+    lam = (plane_z_cm / 100.0 - origin[2]) / axis_base[2]
     if lam <= 0:
         return False, "光轴交点落在相机背后（该姿态下相机没朝桌面看）"
     p_cam = R_cb.T @ (origin + lam * axis_base - origin)
     uvw = calib.K @ (p_cam / p_cam[2])
-    return True, (float(uvw[0]), float(uvw[1]), plane_z)
+    return True, (float(uvw[0]), float(uvw[1]), plane_z_cm)
 
 
 def selftest(verbose=True):
@@ -786,7 +790,7 @@ def selftest(verbose=True):
         u, v = float(uvw[0]), float(uvw[1])
 
         # ---- 3) 正解：本模块应还原出 target ----
-        out = loc.localize(u, v, positions, plane_z=PLANE_Z)
+        out = loc.localize(u, v, positions, plane_z_cm=PLANE_Z)
         err = math.hypot(out["x"] - target_cm[0], out["y"] - target_cm[1])
         good = err < 1e-6
         ok_all = ok_all and good
@@ -806,7 +810,7 @@ def selftest(verbose=True):
         cal_ph = CalibData(X=X_true, K=K_true, dist=[0, 0, 0, 0, 0],
                            X_placeholder=True, K_placeholder=False, sources={})
         loc_ph = EyeInHandLocalizer(cal_ph, kin)
-        out_ph = loc_ph.localize(u_ok, v_ok, positions_a, plane_z=plane_ok)
+        out_ph = loc_ph.localize(u_ok, v_ok, positions_a, plane_z_cm=plane_ok)
         good = out_ph["placeholder"] is True and "占位" in out_ph["flag"]
         ok_all = ok_all and good
         print("自检 3：占位标记透传 -> placeholder=%s  flag=%s  %s"
@@ -818,16 +822,16 @@ def selftest(verbose=True):
     # 不改变几何方向，护栏根本不触发 —— 对着错误的对象测，测了等于没测。
     cases = []
     try:
-        loc.localize(320.0, 240.0, [300, 681], plane_z=PLANE_Z)
+        loc.localize(320.0, 240.0, [300, 681], plane_z_cm=PLANE_Z)
         cases.append(("位置不足 6 路", False, "未报错"))
     except ValueError as e:
         cases.append(("位置不足 6 路", True, str(e)))
 
-    for name, direction, origin, plane in (
+    for name, direction, origin, plane_m in (
             ("视线与平面平行", [0.0, 1.0, 0.0], [0.0, 0.0, 0.1], 0.02),
             ("交点落在相机背后", [0.0, 0.0, 1.0], [0.0, 0.0, 0.1], 0.02)):
         try:
-            ray_plane_intersect(origin, direction, plane)
+            ray_plane_intersect(origin, direction, plane_m)
             cases.append((name, False, "未报错"))
         except ValueError as e:
             cases.append((name, True, str(e)))
@@ -892,7 +896,7 @@ if __name__ == "__main__":
         # 必须用一个「真的在往下看桌面」的姿态。零位是臂全伸竖直朝天，
         # 拿零位跑这条会报「交点落在相机背后」，那是姿态问题不是符号问题。
         positions = [430, 624, 816, 34, 434, 669]
-        out = loc.localize(959.0, 537.0, positions, plane_z=0.0)   # 1920x1080 的画面中心
+        out = loc.localize(959.0, 537.0, positions, plane_z_cm=0.0)   # 1920x1080 的画面中心
         print("数据状态：%s" % out["flag"])
         print("示例（画面正中心像素 959,537）：x=%.2f y=%.2f cm，视线长 %.1f cm"
               % (out["x"], out["y"], out["depth"]))
