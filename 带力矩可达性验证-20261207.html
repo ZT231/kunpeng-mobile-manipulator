@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>带力矩可达性验证 · 2026-12-07</title>
+<style>
+  :root{
+    --bg:#f4f6f9; --card:#ffffff; --ink:#1f2937; --dim:#6b7280;
+    --line:#e5e7eb; --blue:#2563eb; --green:#16a34a; --orange:#ea580c; --red:#dc2626;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:28px}
+  .wrap{max-width:1240px;margin:0 auto}
+  h1{font-size:23px;margin:0 0 4px}
+  .sub{color:var(--dim);font-size:13px;margin-bottom:20px}
+  .grid{display:grid;grid-template-columns:1.15fr 1fr;gap:16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .card h2{font-size:14px;margin:0 0 12px;font-weight:600;color:#374151}
+  .kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+  .kpi div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .kpi b{display:block;font-size:21px;line-height:1.25}
+  .kpi span{font-size:12px;color:var(--dim)}
+  .ok{color:var(--green)} .warn{color:var(--orange)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{padding:6px 8px;text-align:right;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:500;font-size:11.5px}
+  td:first-child,th:first-child{text-align:left}
+  .note{font-size:12.5px;color:var(--dim);line-height:1.75;margin-top:14px}
+  .note b{color:var(--ink)}
+  svg{display:block;width:100%;height:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>带力矩可达性验证</h1>
+  <div class="sub">2026-12-07 · J1~J4 走位，J5/J6 锁定 450/362 · 目标全在正前方 y 轴 · 共 8 点</div>
+
+  <div class="kpi">
+    <div><span>最大实到半径</span><b class="ok">31.7 cm</b><span>旧 SAFE_BOX 只到 15.5</span></div>
+    <div><span>堵转次数</span><b class="ok">0</b><span>8 点全部 OK</span></div>
+    <div><span>最高温度</span><b class="ok">51 ℃</b><span>阈值 70，90 秒内</span></div>
+    <div><span>r 沉降</span><b class="warn">−1.44 cm</b><span>稳定，可预补偿</span></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>末端落点（r-z 侧视）· 圆点=实测，虚线=命令目标</h2>
+      <svg id="rz" viewBox="0 0 660 400"></svg>
+    </div>
+    <div class="card">
+      <h2>到位偏差与关节沉降随半径的变化</h2>
+      <svg id="bars" viewBox="0 0 560 400"></svg>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>逐点明细</h2>
+    <table id="tbl"></table>
+  </div>
+
+  <div class="note">
+    <b>怎么读这组数据</b><br>
+    ① <b>可达性</b>：目标 r 从 16 到 32cm，八点全部到位、固件全部回 <code>OK,ARM,POS</code>，没有一次 <code>ERR,7</code>。r=32 时 J2=91（手掰实测极限 70，余量 21 单位）、J4=588（上限 613）。<br>
+    ② <b>r 方向偏差是稳定系统误差</b>：前四点无补偿平均 −1.44cm（σ 0.12）；后四点加 <code>--r-comp=1.44</code> 后降到 −0.32cm（σ 0.30）。说明这是重力沉降，不是随机抖动。<br>
+    ③ <b>z 方向越远沉得越多</b>：−0.5cm（r=16）到 −2.1cm（r=32）。抓取时若要求爪尖到某一高度，必须按半径分段补偿，不能用一个常数。<br>
+    ④ <b>tilt 随 r 从 0° 增到 +42°</b>：够远处必须以爪尖前倾的姿态伸出，夹爪不是垂直向下的。远端抓取的夹持姿态会明显变斜。<br>
+    ⑤ <b>温升</b>：90 秒连续走八点，J2 只从 29 升到 51℃。对比"J2≈310 静态保持 9 分钟 41→74℃"——热源是<b>长时间保持力矩</b>，不是运动本身。
+  </div>
+</div>
+
+<script>
+const P = [
+  {tgt:16, r:14.56, z:-11.49, dz:-0.49, tmax:33, j2:-5, j3:6,  j4:-5, tilt:0,  seg:1},
+  {tgt:18, r:16.72, z:-11.63, dz:-0.63, tmax:36, j2:-5, j3:8,  j4:0,  tilt:0,  seg:1},
+  {tgt:20, r:18.44, z:-11.93, dz:-0.93, tmax:39, j2:-7, j3:9,  j4:0,  tilt:0,  seg:1},
+  {tgt:22, r:20.51, z:-12.01, dz:-1.01, tmax:43, j2:-6, j3:10, j4:0,  tilt:0,  seg:1},
+  {tgt:25, r:24.43, z:-11.79, dz:-1.59, tmax:43, j2:-8, j3:11, j4:-5, tilt:12, seg:2},
+  {tgt:28, r:27.47, z:-12.04, dz:-1.84, tmax:46, j2:-7, j3:11, j4:-6, tilt:22, seg:2},
+  {tgt:30, r:30.14, z:-11.74, dz:-1.54, tmax:49, j2:-9, j3:3,  j4:-5, tilt:32, seg:2},
+  {tgt:32, r:31.68, z:-12.34, dz:-2.14, tmax:51, j2:-6, j3:11, j4:-6, tilt:42, seg:2}
+];
+
+/* ---------- 图1：r-z 侧视 ---------- */
+(function(){
+  const W=660,H=400, m={l:56,r:22,t:18,b:44};
+  const xr=[13,34], zr=[-12.8,-10.0];
+  const X=r=>m.l+(r-xr[0])/(xr[1]-xr[0])*(W-m.l-m.r);
+  const Y=z=>m.t+(zr[1]-z)/(zr[1]-zr[0])*(H-m.t-m.b);
+  let s='';
+  // 网格
+  for(let z=-12.5; z<=-10.0; z+=0.5){
+    s+=`<line x1="${m.l}" y1="${Y(z)}" x2="${W-m.r}" y2="${Y(z)}" stroke="#eef1f5"/>`;
+    s+=`<text x="${m.l-8}" y="${Y(z)+4}" font-size="10.5" fill="#9aa3af" text-anchor="end">${z.toFixed(1)}</text>`;
+  }
+  for(let r=14;r<=34;r+=2){
+    s+=`<line x1="${X(r)}" y1="${m.t}" x2="${X(r)}" y2="${H-m.b}" stroke="#eef1f5"/>`;
+    s+=`<text x="${X(r)}" y="${H-m.b+16}" font-size="10.5" fill="#9aa3af" text-anchor="middle">${r}</text>`;
+  }
+  s+=`<text x="${W/2}" y="${H-6}" font-size="11.5" fill="#6b7280" text-anchor="middle">末端水平半径 r（cm）</text>`;
+  s+=`<text x="14" y="${H/2}" font-size="11.5" fill="#6b7280" text-anchor="middle" transform="rotate(-90 14 ${H/2})">末端高度 z（cm）</text>`;
+  // 桌面
+  s+=`<line x1="${m.l}" y1="${Y(-11.95)}" x2="${W-m.r}" y2="${Y(-11.95)}" stroke="#9ca3af" stroke-dasharray="7 5" stroke-width="1.6"/>`;
+  s+=`<text x="${W-m.r-4}" y="${Y(-11.95)-7}" font-size="10.5" fill="#6b7280" text-anchor="end">桌面 z=−11.95</text>`;
+  // 旧 SAFE_BOX 上限
+  s+=`<line x1="${X(15.5)}" y1="${m.t}" x2="${X(15.5)}" y2="${H-m.b}" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="4 4" opacity=".75"/>`;
+  s+=`<text x="${X(15.5)+6}" y="${H-m.b-8}" font-size="10.5" fill="#dc2626">旧 SAFE_BOX 15.5</text>`;
+  // 实测机械极限
+  s+=`<line x1="${X(32.8)}" y1="${m.t}" x2="${X(32.8)}" y2="${H-m.b}" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="4 4" opacity=".75"/>`;
+  s+=`<text x="${X(32.8)-6}" y="${H-m.b-8}" font-size="10.5" fill="#16a34a" text-anchor="end">手掰极限 32.8</text>`;
+  // 连线
+  s+=`<polyline fill="none" stroke="#c7d7f7" stroke-width="2" points="${P.map(p=>`${X(p.r)},${Y(p.z)}`).join(' ')}"/>`;
+  // 点
+  P.forEach(p=>{
+    const c = p.seg===1 ? '#2563eb' : '#16a34a';
+    const z0 = p.seg===1 ? -11.0 : -10.2;
+    s+=`<line x1="${X(p.tgt)}" y1="${Y(z0)}" x2="${X(p.tgt)}" y2="${Y(z0+1.0)}" stroke="${c}" stroke-width="1" stroke-dasharray="3 3" opacity=".45"/>`;
+    s+=`<circle cx="${X(p.r)}" cy="${Y(p.z)}" r="6" fill="${c}" opacity=".92"/>`;
+    s+=`<circle cx="${X(p.r)}" cy="${Y(p.z)}" r="6" fill="none" stroke="#fff" stroke-width="1.6"/>`;
+    s+=`<text x="${X(p.r)+9}" y="${Y(p.z)-8}" font-size="10.5" fill="${c}">${p.tgt}</text>`;
+  });
+  // 图例
+  s+=`<circle cx="${m.l+8}" cy="${m.t+6}" r="5" fill="#2563eb"/><text x="${m.l+18}" y="${m.t+10}" font-size="10.5" fill="#6b7280">z 目标 −11.0（无补偿）</text>`;
+  s+=`<circle cx="${m.l+185}" cy="${m.t+6}" r="5" fill="#16a34a"/><text x="${m.l+195}" y="${m.t+10}" font-size="10.5" fill="#6b7280">z 目标 −10.2 + r 补偿 1.44</text>`;
+  document.getElementById('rz').innerHTML=s;
+})();
+
+/* ---------- 图2：偏差 + 沉降 ---------- */
+(function(){
+  const W=560,H=400, m={l:52,r:56,t:30,b:46};
+  const xr=[14,33];
+  const X=r=>m.l+(r-xr[0])/(xr[1]-xr[0])*(W-m.l-m.r);
+  const Yv=v=>m.t+((v+12)/26)*180;            // 上区：沉降 −12..+14 单位（−12 顶端）
+  const Yt=t=>250+(1-(t-25)/45)*(H-250-m.b);  // 下区：温度 25..70
+  let s='';
+
+  s+=`<text x="${m.l}" y="16" font-size="11" fill="#6b7280">关节沉降（实测−命令，位置单位）</text>`;
+  s+=`<text x="${W-m.r}" y="16" font-size="10" fill="#9aa3af" text-anchor="end">柱序 J2 / J3 / J4</text>`;
+  [-10,-5,0,5,10].forEach(v=>{
+    s+=`<line x1="${m.l}" y1="${Yv(v)}" x2="${W-m.r}" y2="${Yv(v)}" stroke="#eef1f5"/>`;
+    s+=`<text x="${m.l-8}" y="${Yv(v)+4}" font-size="10" fill="#9aa3af" text-anchor="end">${v>0?'+':''}${v}</text>`;
+  });
+  const bw=11, gap=3;
+  P.forEach(p=>{
+    const cols=[['#93b4f5',p.j2],['#5b8def',p.j3],['#2563eb',p.j4]];
+    cols.forEach((c,i)=>{
+      const x=X(p.r)+ (i-1)*(bw+gap) - bw/2;
+      const y0=Yv(0), y1=Yv(c[1]);
+      s+=`<rect x="${x}" y="${Math.min(y0,y1)}" width="${bw}" height="${Math.abs(y1-y0)||1}" fill="${c[0]}" rx="1.5"/>`;
+    });
+    s+=`<text x="${X(p.r)}" y="224" font-size="9.5" fill="#9aa3af" text-anchor="middle">${p.tgt}</text>`;
+  });
+
+  // 温度
+  s+=`<text x="${m.l}" y="244" font-size="11" fill="#6b7280">最高温度（℃）</text>`;
+  [30,40,50,60].forEach(t=>{
+    s+=`<line x1="${m.l}" y1="${Yt(t)}" x2="${W-m.r}" y2="${Yt(t)}" stroke="#eef1f5"/>`;
+    s+=`<text x="${m.l-8}" y="${Yt(t)+4}" font-size="10" fill="#9aa3af" text-anchor="end">${t}</text>`;
+  });
+  s+=`<line x1="${m.l}" y1="${Yt(66)}" x2="${W-m.r}" y2="${Yt(66)}" stroke="#dc2626" stroke-dasharray="4 4" opacity=".6"/>`;
+  s+=`<text x="${W-m.r}" y="${Yt(66)-5}" font-size="9.5" fill="#dc2626" text-anchor="end">中止阈值 66</text>`;
+  s+=`<line x1="${m.l}" y1="${Yt(70)}" x2="${W-m.r}" y2="${Yt(70)}" stroke="#dc2626" stroke-dasharray="2 4" opacity=".35"/>`;
+  s+=`<polyline fill="none" stroke="#ea580c" stroke-width="2"
+        points="${P.map(p=>`${X(p.r)},${Yt(p.tmax)}`).join(' ')}"/>`;
+  P.forEach(p=>{
+    s+=`<circle cx="${X(p.r)}" cy="${Yt(p.tmax)}" r="4" fill="#ea580c"/>`;
+    s+=`<text x="${X(p.r)}" y="${Yt(p.tmax)-9}" font-size="9.5" fill="#ea580c" text-anchor="middle">${p.tmax}</text>`;
+  });
+  s+=`<text x="${W/2}" y="${H-8}" font-size="11" fill="#6b7280" text-anchor="middle">命令目标半径 r（cm）</text>`;
+  document.getElementById('bars').innerHTML=s;
+})();
+
+/* ---------- 表 ---------- */
+(function(){
+  let h='<tr><th>目标 r</th><th>tilt</th><th>实到 r</th><th>实到 z</th><th>Δr</th><th>Δz</th><th>J2</th><th>J3</th><th>J4</th><th>最高温</th></tr>';
+  P.forEach(p=>{
+    const dc = Math.abs(p.dz)>1.5 ? 'warn':'';
+    h+=`<tr><td>${p.tgt}</td><td>${p.tilt>0?'+':''}${p.tilt}°</td>
+        <td>${p.r.toFixed(2)}</td><td>${p.z.toFixed(2)}</td>
+        <td>${p.seg===1?'−':''}${Math.abs(p.r-p.tgt).toFixed(2)}</td>
+        <td class="${dc}">${p.dz.toFixed(2)}</td>
+        <td>${p.j2>0?'+':''}${p.j2}</td><td>${p.j3>0?'+':''}${p.j3}</td><td>${p.j4>0?'+':''}${p.j4}</td>
+        <td>${p.tmax}</td></tr>`;
+  });
+  document.getElementById('tbl').innerHTML=h;
+})();
+</script>
+</body>
+</html>

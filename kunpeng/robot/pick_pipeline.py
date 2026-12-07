@@ -262,8 +262,8 @@ def check_serial(api_base):
     got = http_json(api_base + "/api/state", {})
     if not got.get("ok"):
         raise Fatal("读 /api/state 失败：%s\n"
-                    "  ⇒ 串口没连？先 POST /api/open {\"port\":\"/dev/serial/by-id/"
-                    "usb-1a86_USB_Serial-if00-port0\"}" % got.get("error"))
+                    "  ⇒ 串口没连？先 POST /api/open {}（不传 port = 自动探测 CH341）"
+                    % got.get("error"))
     positions = got.get("positions")
     if not (isinstance(positions, list) and len(positions) == 6):
         raise Fatal("状态格式异常：%r" % (positions,))

@@ -88,15 +88,16 @@ def main():
     ap_.add_argument("--lift", type=float, default=0.0,
                      help="合爪后垂直抬起多少 cm（保持 x/y 与 tilt）")
     ap_.add_argument("--no-park", action="store_true")
-    ap_.add_argument("--j4-max", type=int, default=450,
-                     help="J4 上限。默认 450（堵转 552 留 100 余量）；够不到桌面时可放到 530"
-                          "（PRE_ENV 上限 537、堵转 552）。放宽会打印警告。")
+    ap_.add_argument("--j4-max", type=int, default=None,
+                     help="覆盖 J4 上限（默认不覆盖，直接用 eye_servo.SAFE_BOX 里的 690）。"
+                          "2026-12-07 实测：手掰到 643、带力矩走到 588 无堵转、零位 677；"
+                          "旧记录里的「堵转 552」是安全盒卡住时的误判。")
     args = ap_.parse_args()
 
     x, y = [float(v) for v in args.xy.split(",")]
-    if args.j4_max > 450:
-        print("⚠ 把 J4 上限临时放宽到 %d（默认 450，实测堵转 552、PRE_ENV 上限 537）"
-              % args.j4_max)
+    if args.j4_max is not None:
+        print("⚠ J4 上限从 SAFE_BOX 的 %d 改成 %d（手掰实测 643，零位 677）"
+              % (es.SAFE_BOX[3][1], args.j4_max))
         es.SAFE_BOX[3] = (es.SAFE_BOX[3][0], args.j4_max)
     s = es.PixelServo(frames=3, verbose=True)
     try:

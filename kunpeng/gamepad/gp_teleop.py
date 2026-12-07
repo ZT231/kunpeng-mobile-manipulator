@@ -35,7 +35,22 @@ import time
 # ============================ 1. 配置区（按实车改这里） ============================
 
 # --- 串口 ---
-CAR_PORT_DEFAULT = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"  # CH341 不翻号，用 by-id
+# 不写死 by-id 全名：CH341 的 by-id 名随芯片批次/内核变（usb-1a86_USB_Serial-... 或
+# usb-1a86_USB2.0-Serial-...），写死换台设备就 FileNotFoundError（2026-12-07 实测踩到）。
+# 这里按前缀 usb-1a86* 通配；若板上同时插了多个 CH341（如底盘+机械臂各一颗），
+# 名字会分不清，必须用 --car-port 显式指定。
+def _detect_car_port():
+    d = "/dev/serial/by-id"
+    try:
+        names = [n for n in sorted(os.listdir(d)) if n.startswith("usb-1a86")]
+    except OSError:
+        return ""
+    if len(names) > 1:
+        print("⚠ 发现多个 CH341（%s），默认取第一个；请用 --car-port 指定底盘那颗" % (names,))
+    return os.path.join(d, names[0]) if names else ""
+
+
+CAR_PORT_DEFAULT = _detect_car_port() or "/dev/ttyUSB0"
 CAR_BAUD = 115200
 ARM_BAUD = 115200
 ARM_SEND_MS = 80          # 每次下发的舵机行程时间（ms）；越小越跟手、越大越平滑

@@ -19,6 +19,9 @@
  *   $ARM,RAW,<轴号1~6>[,<窗口ms 10~300>]          回 $OK,RAW,id=,n=,tx=,<hex>（原始字节嗅探，排障用）
  *   $ARM,SOFF,<轴号1~6>[,<偏差-125~125>]          读/写该轴舵机内部角度偏差（零位物理修正，掉电保存）
  *   $ARM,CLRFAULT                                 清过温锁停（须温度已回落）
+ *   $ARM,RELAX[,0|1]                              力矩卸载：0/省略=六轴卸力（舵机无力矩，可手掰，
+ *                                                 ARM,READ 仍可正常读位置）；1=六轴上力（先逐轴把
+ *                                                 目标写成当前位置，避免朝旧目标猛冲）
  *
  * 【回帧语义 · 零误导】POS/J/HOME 不再「受理即回 OK」：下发动作后等待 ArmTask 回读验证，
  *   只有确认舵机真的产生了位移（或本来就已在目标位）才回 OK；否则回真实错误码。
@@ -1328,6 +1331,54 @@ int ARM_Exec(const char *arg, char *out, uint16_t out_max)
     {
         if (SB_ClearFault(&s_sb) != SB_OK) return ARM_ERR_FAULT;
         (void)snprintf(out, out_max, "OK,ARM,CLR");
+        return ARM_OK;
+    }
+
+    /* ---------- 力矩卸载 / 上力（CMD 31，手掰标定用） ----------
+     *   $ARM,RELAX       六轴全部卸力（舵机无力矩，手可掰动，ARM,READ 照常能读位置）
+     *   $ARM,RELAX,1     六轴重新上力（**先把目标设成当前位置**再上力，见下）
+     *
+     * 🔴 为什么这是必要的：舵机带位置环时手掰会被顶住 —— 输出轴不动、电机持续大电流，
+     *    既掰不动又发热，还可能崩齿。卸力后输出轴自由，CMD 28 位置读取不受影响，
+     *    于是「人手掰到极限 + 程序定时读位置」才成立。
+     *
+     * 🔴 上力为什么要先写当前位置：卸力期间手把臂掰走了，舵机内部记的目标还是**卸力前**的。
+     *    直接上力 ⇒ 舵机立刻朝旧目标猛冲。所以先逐轴 MOVE_TIME_WRITE(当前位置)、
+     *    等 60ms 让舵机收下，再打力矩。这是「卸力回位砸臂」的唯一防线。
+     *
+     * 🔴 卸力后重力会立刻把臂拉下来（J2 最狠）：调用方必须扶着，或在低位使用。
+     * ⚠ 卸力期间不要再发 POS/J/JD —— 舵机会记住新目标，上力时一并冲过去。 */
+    if (strcmp(sub, "RELAX") == 0)
+    {
+        uint8_t enable = 0U;
+        uint8_t k;
+
+        if (arm_parse_u32(&p, &v)) enable = (v != 0U) ? 1U : 0U;
+
+        if (enable != 0U)
+        {
+            for (k = 0U; k < SB_JOINT_NUM; k++)
+            {
+                uint16_t pos = 0U;
+                if (SB_ReadPos(&s_sb, k, &pos) == SB_OK)
+                {
+                    (void)SB_MovePos(&s_sb, k, pos, 20U);   /* 目标 := 当前，20ms 原地 */
+                }
+            }
+            /* 等六帧都被舵机收下。不用 HAL_Delay：本文件一直用 HAL_GetTick 忙等，
+               保持同一套写法（协议任务里阻塞 60ms 不会死锁，命令分发本来就在任务里）。 */
+            {
+                uint32_t t0 = HAL_GetTick();
+                while ((uint32_t)(HAL_GetTick() - t0) < 60U) { }
+            }
+        }
+
+        for (k = 0U; k < SB_JOINT_NUM; k++)
+        {
+            (void)SB_SetLoad(&s_sb, k, enable);
+        }
+
+        (void)snprintf(out, out_max, "OK,ARM,RELAX,%u", (unsigned)enable);
         return ARM_OK;
     }
 

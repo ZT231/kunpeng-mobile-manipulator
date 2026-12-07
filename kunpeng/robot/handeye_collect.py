@@ -45,7 +45,53 @@ except ImportError:
     sys.exit("缺少 pyserial：pip3 install pyserial")
 
 # ---------------------------------------------------------------- 硬件参数
-PORT = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+# 串口号：不写死 by-id 全名。CH341 的 by-id 名由芯片内部字符串决定，
+# 不同批次/不同内核会给出 usb-1a86_USB_Serial-... 或 usb-1a86_USB2.0-Serial-...，
+# 写死全名换台设备就 FileNotFoundError（2026-12-07 实测踩到）。
+# 探测顺序与 web_control.detect_serial_port() 一致：
+#   ① /dev/serial/by-id/ 下前缀 usb-1a86*（稳定别名，通配不写全名）
+#   ② /sys 里 idVendor:idProduct = 1a86:7523 的 ttyUSBn（按设备身份认）
+#   ③ 兜底：任意一个 /dev/ttyUSBn
+# 这样单一真相源在"CH341 这个身份"上，换批次/换内核不用改代码。
+_CH341_VID = "1a86"
+_CH341_PID = "7523"
+
+
+def detect_port():
+    """返回当前可用的 CH341 串口路径；找不到时返回 ""（由调用方报错）。"""
+    by_id = "/dev/serial/by-id"
+    try:
+        for name in sorted(os.listdir(by_id)):
+            if name.startswith("usb-" + _CH341_VID):
+                return os.path.join(by_id, name)
+    except OSError:
+        pass
+
+    sys_tty = "/sys/class/tty"
+    try:
+        names = sorted(n for n in os.listdir(sys_tty) if n.startswith("ttyUSB"))
+    except OSError:
+        names = []
+    fallback = ""
+    for name in names:
+        # /sys/class/tty/ttyUSBn/device 指向 usb interface，往上一级才是 device
+        dev_dir = os.path.join(sys_tty, name, "device", "..")
+        vid = pid = ""
+        try:
+            with open(os.path.join(dev_dir, "idVendor")) as f:
+                vid = f.read().strip().lower()
+            with open(os.path.join(dev_dir, "idProduct")) as f:
+                pid = f.read().strip().lower()
+        except OSError:
+            pass
+        if vid == _CH341_VID and pid == _CH341_PID:
+            return "/dev/" + name
+        if not fallback:
+            fallback = "/dev/" + name
+    return fallback
+
+
+PORT = detect_port() or "/dev/ttyUSB0"   # 兼容旧代码里对 PORT 的读；实际开串口时再探测一次
 BAUD = 115200
 
 # 相机不走 V4L2：这台板上 ls /dev/video* 全部 No such file，v4l2-ctl 也没装，
@@ -156,7 +202,12 @@ def make_frame(payload):
 class Bus(object):
     """$ARM 总线：一问一答，回帧以 OK/ERR 开头。"""
 
-    def __init__(self, port=PORT, baud=BAUD):
+    def __init__(self, port=None, baud=BAUD):
+        # port=None ⇒ 开串口这一刻再探测一次（import 时设备可能还没插）
+        if not port:
+            port = detect_port()
+        if not port:
+            sys.exit("没找到 CH341 串口：确认已插线（ls /dev/serial/by-id/ 或 /dev/ttyUSB*）")
         self.ser = serial.Serial(port, baud, timeout=0.05)
         time.sleep(0.2)
         self.drain()
@@ -1058,13 +1109,23 @@ PRE_ENV = [(364, 622), (162, 730), (312, 944), (228, 537)]
 
 
 def read_positions(bus, tries=3):
+    """读六路位置。任何一路为 0 / 越界 ⇒ 视为无效并重试。
+
+    🔴 为什么必须滤掉 0：固件里每轴的 `j->pos` 初值是 0，上电后到该轴被成功
+       轮询到之前，`$ARM,READ` 会照原样回 `OK,POS,0,...` —— 格式完全合法，
+       但物理上舵机不可能在位置 0（那是机械极限之外）。2026-12-07 实测踩到：
+       拿这个 0 去算 FK，末端位置整个错掉，后续 IK 全部"无解"，
+       看起来像硬件坏了，其实只是一次没读到的初值。
+    """
     for _ in range(tries):
         r = bus.ask("ARM,READ", timeout=1.5)
         if r.startswith("OK,POS,"):
             try:
-                return [int(v) for v in r.split(",")[2:8]]
+                v = [int(x) for x in r.split(",")[2:8]]
             except ValueError:
-                pass
+                v = []
+            if len(v) == 6 and all(0 < p <= 1000 for p in v):
+                return v
         time.sleep(0.35)
     return None
 

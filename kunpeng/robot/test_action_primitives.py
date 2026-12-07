@@ -150,8 +150,11 @@ def main():
     print("用例2 plan_place 结构（4 步，J6 合→合→开→开）✓")
 
     # ---- 用例 3：clip_positions 限位裁剪必须生效且被报告 ----
+    #    断言引用 SAFE_LIMITS 而不是写死数字：本用例测的是「裁剪逻辑有没有生效」，
+    #    边界值本身由 test_safe_box.py 负责（那边跟随 2026-12-07 手掰实测）。
     clipped, names = ap.clip_positions((-50, 500, 500, 1200, 500, 800))
-    assert clipped == (10, 500, 500, 990, 500, 681), clipped
+    assert clipped == (ap.SAFE_LIMITS[0][0], 500, 500, ap.SAFE_LIMITS[3][1],
+                       500, ap.SAFE_LIMITS[5][1]), clipped
     assert names == ["J1", "J4", "J6"], names
     same, none_clipped = ap.clip_positions(ap.HOME_POSITIONS)
     assert same == ap.HOME_POSITIONS and none_clipped == [], (same, none_clipped)

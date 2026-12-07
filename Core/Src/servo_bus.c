@@ -655,6 +655,23 @@ int SB_MoveStop(SB_Handle *h, uint8_t joint)
     return sb_send(h->j[joint].id, SB_CMD_MOVE_STOP, NULL, 0U);
 }
 
+/* 力矩卸载/装载（CMD 31 SERVO_LOAD_OR_UNLOAD_WRITE，参数 1 字节：0=卸力 1=上力）。
+ *
+ * 🔴 用途：手掰标定。舵机带位置环时，手掰会被位置环顶住 —— 输出轴不动、电机持续
+ *    大电流，既掰不动也发热，还可能崩齿。卸力之后输出轴自由，CMD 28 位置读取照常，
+ *    于是「人手掰到极限 + 程序定时读位置」才成立。
+ * 🔴 安全：卸力瞬间重力就把臂拉下来（J2 最狠）。调用方必须先扶住，或让臂处于低位。
+ * 🔴 写命令、无回包：返回 SB_OK 只代表帧发出去了，不保证舵机真的卸了。
+ *    要确认，用 SB_ReadPos 看手掰时读数会不会跟着变（卸力后一定变）。 */
+int SB_SetLoad(SB_Handle *h, uint8_t joint, uint8_t enable)
+{
+    uint8_t par;
+    if (!h || joint >= SB_JOINT_NUM) return SB_ERR_PARAM;
+    if (!h->j[joint].online) return SB_ERR_OFFLINE;   /* 离线就别假装发出去了 */
+    par = enable ? 1U : 0U;
+    return sb_send(h->j[joint].id, SB_CMD_LOAD_UNLOAD, &par, 1U);
+}
+
 /* 这里**故意没有** SB_MoveResume：
  * CMD 11 (SERVO_MOVE_START) 只负责「执行 CMD 7 预置的动作」，本工程从不下发 CMD 7，
  * 单独发 CMD 11 是空触发；而且它是写命令、无回包，返回码只能证明「帧发出去了」，

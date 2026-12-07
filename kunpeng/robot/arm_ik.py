@@ -65,12 +65,65 @@ class ArmIK:
         self.PPD = 1.0 / self.pos_per_deg   # 位置/度 ≈ 4.167
         self.joints = p["joints"]
 
+    # ---- 关节物理限位（位置单位，与固件 servo_bus.h 的软限位一致）----
+    # 🔴 为什么 IK 必须自己管这件事：`_deg_to_pos` 注释写着「不夹紧，限位交固件」，
+    #    但固件的 SB_ClampPos 是**静默钳位**——越界的目标会被悄悄改成 10 / 990 再执行。
+    #    对 J1 这种「角度差 6° ⇒ 位置差 358°」的关节，静默钳位等于让底座猛冲一圈。
+    #    2026-12-07 实测：目标在后方扇区时 th1=+177.3° → 位置 1214 → 钳到 990，
+    #    J1 从另一端一路甩到极限。所以限位检查必须在**下发之前**做，越界就报错。
+    POS_LIMIT = {
+        "J1": (10, 990),
+        "J2": (10, 990),
+        "J3": (10, 940),      # 前伸堵转实测下巴，固件 SB_J3_POS_MAX=940
+        "J4": (100, 990),
+        "J5": (10, 990),
+        "J6": (300, 681),     # 300=全张、681=全闭
+    }
+
+    def joint_deg_limits(self, name):
+        """该关节舵机行程对应的物理角范围 (deg_lo, deg_hi)，已按 dir 归一到小→大。"""
+        z = self.joints[name]
+        p_lo, p_hi = self.POS_LIMIT[name]
+        a = (p_lo - z["pos_zero"]) * self.pos_per_deg * z["dir"]
+        b = (p_hi - z["pos_zero"]) * self.pos_per_deg * z["dir"]
+        return (min(a, b), max(a, b))
+
+    def _resolve_j1(self, th1, cur_j1_deg=None):
+        """把 atan2 给出的方位角落到 J1 真正能去的那个等价角上。
+
+        大白话：底座只能左右各转一百多度，目标跑到背后时，"往前偏 177°"和
+                "往后偏 183°"是同一个方向，但舵机只能走其中一个，且绝不能用
+                钳位硬掰过去。
+        规范定义：在 {th1 + 360k} 里筛出落在 [J1_lo, J1_hi] 的等价角；
+                 都不在 ⇒ 该目标不可达，抛 ValueError。
+        返回：可用的等价角（度）。
+        """
+        lo, hi = self.joint_deg_limits("J1")
+        cands = [th1 - 360.0, th1, th1 + 360.0]
+        valid = [c for c in cands if lo - 1e-6 <= c <= hi + 1e-6]
+        if not valid:
+            raise ValueError(
+                "目标方位 %.1f° 超出 J1 舵机行程 [%.1f°, %.1f°]（位置 %d~%d）。"
+                "底座云台机械上能转 360°，但这颗舵机只有 240° 行程 —— "
+                "请把目标放到正前方 ±%.0f° 内，或改用反手姿态（J1 转 180°）"
+                % (th1, lo, hi, self.POS_LIMIT["J1"][0], self.POS_LIMIT["J1"][1],
+                   (hi - lo) / 2.0))
+        # 有多个等价角时选「离当前 J1 最近」的：关节走得最少，也不会来回甩
+        ref = 0.0 if cur_j1_deg is None else float(cur_j1_deg)
+        return min(valid, key=lambda c: abs(c - ref))
+
     # ---- 逆运动学 ----
-    def solve(self, x, y, z=None, wrist=0.0, claw=0.0, tilt=0.0):
+    def solve(self, x, y, z=None, wrist=0.0, claw=0.0, tilt=0.0, cur_j1=None):
         """工作台坐标 (x,y) cm -> 6 关节角度(度)。z 为抓取高度 cm，必须显式传入
         （已取消固定 grab_height，目标高度由深度相机/调用方给出）。
+
         wrist: J5 夹爪朝向(度)；claw: J6 夹爪开合(度)；tilt: 夹爪前倾角(度)，0=垂直向下。
-        输出为物理角度（正前方/竖直向上=0°），与量角器实测基准一致。"""
+        cur_j1: 当前 J1 物理角(度)，可选。给了就在「等价角」里挑最省运动的那一个；
+                不给则默认以正前方(0°)为参考。
+        输出为物理角度（正前方/竖直向上=0°），与量角器实测基准一致。
+
+        🔴 目标落在底座背后扇区时会抛 ValueError（J1 行不到），不再静默钳位。
+        """
         if z is None:
             raise ValueError("solve() 需要显式 z（抓取高度 cm）；已取消 grab_height 默认值")
 
@@ -116,7 +169,9 @@ class ArmIK:
 
         # ---- 转换为物理角度（正前方/竖直向上/垂直向下 = 0°）----
         th1 = th1_m - 90.0
-        th1 = (th1 + 180.0) % 360.0 - 180.0   # 归一化到 [-180,180)，避免后方目标方向翻转
+        # 🔴 不再归一化到 [-180,180) 后就完事：J1 舵机行程只有 240°，必须在
+        #    「等价角」里挑一个它真能到的；一个都不到就报不可达（详见 _resolve_j1）。
+        th1 = self._resolve_j1(th1, cur_j1)
         th2 = th2_m - 90.0                    # 竖直向上=0°
         th3 = th3_m - 90.0                    # 竖直向上=0°
         th4 = th4_m + 90.0                    # 垂直向下=0°

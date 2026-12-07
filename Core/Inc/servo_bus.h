@@ -119,6 +119,12 @@ extern "C" {
 #define SB_CMD_TEMP_READ           26U    /* 返回 温度(1B ℃) */
 #define SB_CMD_VIN_READ            27U    /* 返回 电压(2B mV) */
 #define SB_CMD_POS_READ            28U    /* 返回 位置(2B 0~1000) */
+/* 力矩卸载（幻尔 SERVO_LOAD_OR_UNLOAD_WRITE）：
+   参数 1 字节 —— 0 = 卸载掉电（舵机无力矩，可以用手掰动），1 = 装载（恢复位置环）。
+   写命令、无回包，返回码只代表「帧发出去了」。
+   🔴 为什么需要它：手眼/限位标定要「人手掰臂 + 程序连续读位置」，舵机带着位置环时
+      手掰会被顶住（大电流、发热、可能崩齿）。2026-12-07 加入。 */
+#define SB_CMD_LOAD_UNLOAD         31U
 
 /* 位置单位 */
 #define SB_POS_MIN              0U
@@ -241,6 +247,11 @@ int  SB_MovePos(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
 int  SB_MoveFast(SB_Handle *h, uint8_t joint, uint16_t pos, uint16_t time_ms);
 int  SB_MoveAll(SB_Handle *h, const uint16_t pos[SB_JOINT_NUM], uint16_t time_ms);
 int  SB_MoveStop(SB_Handle *h, uint8_t joint);
+
+/* 力矩卸载/装载：enable=0 卸力（手可掰动，位置仍可用 SB_ReadPos 读）、1 恢复。
+   🔴 卸力后重力会直接把臂拉下来：调用方必须先扶住，或只在低位/贴桌姿态使用。
+   🔴 卸力只影响输出力矩，不影响 CMD 28 位置读取 —— 这正是「手掰标定」的依据。 */
+int  SB_SetLoad(SB_Handle *h, uint8_t joint, uint8_t enable);
 /* 注：没有 SB_MoveResume。CMD 11 只能「执行 CMD 7 预置的动作」，单独发是空触发，
    本工程也不下发 CMD 7；停下来的臂要再动，靠重新下发目标（见 arm_robot.c 的 RESUME 分支）。 */
 
